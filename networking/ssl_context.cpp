@@ -21,6 +21,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs7.h>
 
 #include <cstring>
 #include <sstream>
@@ -90,6 +91,143 @@ struct SessionCacheAccess {
     }
 };
 
+// =============================================================================
+// Missing intermediates (AIA "CA Issuers" fetching, as Chrome and Safari do)
+// =============================================================================
+
+struct IssuerCompletion {
+    // Downloaded intermediates by URL, shared by all connections (never freed)
+    static std::mutex& cacheMutex() { static std::mutex* m = new std::mutex(); return *m; }
+    static std::unordered_map<std::string, std::vector<X509*>>& cache() {
+        static auto* c = new std::unordered_map<std::string, std::vector<X509*>>();
+        return *c;
+    }
+
+    static bool isMissingIssuer(int error) {
+        return error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
+               error == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE;
+    }
+
+    // Verify callback for sockets with an issuer fetcher: lets the handshake go
+    // on when the only problem is a missing intermediate, so the chain can be
+    // completed and verified again afterwards. Every other error still fails.
+    static int verifyCallback(int preverifyOk, X509_STORE_CTX* storeCtx) {
+        if (preverifyOk) return 1;
+        SSL* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(storeCtx, SSL_get_ex_data_X509_STORE_CTX_idx()));
+        auto* socket = ssl ? static_cast<SSLContext::SSLSocket*>(SSL_get_app_data(ssl)) : nullptr;
+        if (socket && socket->issuerFetcher_ && isMissingIssuer(X509_STORE_CTX_get_error(storeCtx))) {
+            socket->missingIssuer_ = true;
+            return 1;
+        }
+        return 0;
+    }
+
+    // "CA Issuers" URL from a certificate's Authority Information Access
+    static std::string caIssuersUrl(X509* cert) {
+        std::string url;
+        auto* aia = static_cast<AUTHORITY_INFO_ACCESS*>(X509_get_ext_d2i(cert, NID_info_access, nullptr, nullptr));
+        if (!aia) return url;
+        for (int i = 0; i < sk_ACCESS_DESCRIPTION_num(aia) && url.empty(); ++i) {
+            ACCESS_DESCRIPTION* ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+            if (OBJ_obj2nid(ad->method) != NID_ad_ca_issuers || ad->location->type != GEN_URI) continue;
+            const ASN1_IA5STRING* uri = ad->location->d.uniformResourceIdentifier;
+            std::string candidate(reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)),
+                                  static_cast<size_t>(ASN1_STRING_length(uri)));
+            if (candidate.rfind("http://", 0) == 0 || candidate.rfind("https://", 0) == 0) url = candidate;
+        }
+        AUTHORITY_INFO_ACCESS_free(aia);
+        return url;
+    }
+
+    // Certificates in a download: DER, PEM, or a PKCS#7 bundle (.p7c)
+    static std::vector<X509*> parseCertificates(const std::vector<uint8_t>& data) {
+        std::vector<X509*> certs;
+        if (data.empty()) return certs;
+        const unsigned char* p = data.data();
+        if (X509* der = d2i_X509(nullptr, &p, static_cast<long>(data.size()))) {
+            certs.push_back(der);
+            return certs;
+        }
+        p = data.data();
+        if (PKCS7* p7 = d2i_PKCS7(nullptr, &p, static_cast<long>(data.size()))) {
+            STACK_OF(X509)* inner = nullptr;
+            int type = OBJ_obj2nid(p7->type);
+            if (type == NID_pkcs7_signed && p7->d.sign) inner = p7->d.sign->cert;
+            else if (type == NID_pkcs7_signedAndEnveloped && p7->d.signed_and_enveloped)
+                inner = p7->d.signed_and_enveloped->cert;
+            for (int i = 0; inner && i < sk_X509_num(inner); ++i) {
+                X509* c = sk_X509_value(inner, i);
+                X509_up_ref(c);
+                certs.push_back(c);
+            }
+            PKCS7_free(p7);
+            if (!certs.empty()) return certs;
+        }
+        BIO* bio = BIO_new_mem_buf(data.data(), static_cast<int>(data.size()));
+        while (bio) {
+            X509* pem = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+            if (!pem) break;
+            certs.push_back(pem);
+        }
+        if (bio) BIO_free(bio);
+        ERR_clear_error();
+        return certs;
+    }
+
+    // The intermediates at url, from the cache or downloaded once
+    static std::vector<X509*> issuersAt(const std::string& url, const SSLContext::SSLSocket::IssuerFetcher& fetch) {
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex());
+            auto it = cache().find(url);
+            if (it != cache().end()) return it->second;
+        }
+        std::vector<X509*> certs = parseCertificates(fetch(url));
+        if (certs.empty()) return certs;  // not cached: the next connection tries again
+        std::lock_guard<std::mutex> lock(cacheMutex());
+        auto inserted = cache().emplace(url, certs);
+        if (!inserted.second) {  // another connection got there first
+            for (X509* c : certs) X509_free(c);
+            return inserted.first->second;
+        }
+        return certs;
+    }
+
+    // Verifies the server's chain again, downloading missing intermediates (up to
+    // a few levels); hostname, purpose and trust are checked as in the handshake
+    static bool complete(SSL* ssl, const SSLContext::SSLSocket::IssuerFetcher& fetch) {
+        STACK_OF(X509)* sent = SSL_get_peer_cert_chain(ssl);
+        if (!sent || sk_X509_num(sent) == 0) return false;
+        X509* leaf = sk_X509_value(sent, 0);
+        STACK_OF(X509)* untrusted = sk_X509_dup(sent);
+        if (!untrusted) return false;
+
+        bool ok = false;
+        for (int round = 0; round < 4 && !ok; ++round) {
+            X509_STORE_CTX* storeCtx = X509_STORE_CTX_new();
+            if (!storeCtx) break;
+            if (X509_STORE_CTX_init(storeCtx, SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), leaf, untrusted) != 1) {
+                X509_STORE_CTX_free(storeCtx);
+                break;
+            }
+            X509_STORE_CTX_set_default(storeCtx, "ssl_server");
+            X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(storeCtx), SSL_get0_param(ssl));
+            ok = X509_verify_cert(storeCtx) == 1;
+            int error = X509_STORE_CTX_get_error(storeCtx);
+            X509* stuck = X509_STORE_CTX_get_current_cert(storeCtx);
+            std::string url = (!ok && isMissingIssuer(error) && stuck) ? caIssuersUrl(stuck) : "";
+            X509_STORE_CTX_free(storeCtx);
+            if (ok || url.empty()) break;
+
+            std::vector<X509*> found = issuersAt(url, fetch);
+            if (found.empty()) break;
+            for (X509* c : found) sk_X509_push(untrusted, c);  // borrowed from the cache
+        }
+        sk_X509_free(untrusted);  // the stack only; its certificates belong to others
+        ERR_clear_error();
+        return ok;
+    }
+};
+
 #ifdef _WIN32
 // Copies the certificates of a Windows system store ("ROOT", "CA") into
 // OpenSSL's trust store; returns how many were added.
@@ -144,8 +282,7 @@ bool SSLContext::initialize() {
         SSL_OP_NO_TLSv1 |
         SSL_OP_NO_TLSv1_1 |
         SSL_OP_NO_COMPRESSION |           // Disable CRIME attack vector
-        SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION |
-        SSL_OP_CIPHER_SERVER_PREFERENCE   // Let server choose cipher
+        SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION
     );
     
     // Set TLS version range
@@ -159,14 +296,25 @@ bool SSLContext::initialize() {
         "TLS_CHACHA20_POLY1305_SHA256:"
         "TLS_AES_128_GCM_SHA256");
     
-    // TLS 1.2 ciphers (AEAD only, no CBC)
+    // TLS 1.2 ciphers: the set Firefox offers. AEAD with forward secrecy first;
+    // then ECDHE with AES-CBC and plain RSA key exchange, which many older
+    // servers (banks, government sites, appliances) still only speak. Without
+    // them those sites fail with "handshake failure" before any HTTP is sent.
     SSL_CTX_set_cipher_list(sslCtx,
-        "ECDHE-ECDSA-AES256-GCM-SHA384:"
-        "ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-AES128-GCM-SHA256:"
+        "ECDHE-RSA-AES128-GCM-SHA256:"
         "ECDHE-ECDSA-CHACHA20-POLY1305:"
         "ECDHE-RSA-CHACHA20-POLY1305:"
-        "ECDHE-ECDSA-AES128-GCM-SHA256:"
-        "ECDHE-RSA-AES128-GCM-SHA256");
+        "ECDHE-ECDSA-AES256-GCM-SHA384:"
+        "ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-AES256-SHA:"
+        "ECDHE-ECDSA-AES128-SHA:"
+        "ECDHE-RSA-AES128-SHA:"
+        "ECDHE-RSA-AES256-SHA:"
+        "AES128-GCM-SHA256:"
+        "AES256-GCM-SHA384:"
+        "AES128-SHA:"
+        "AES256-SHA");
     
     // ===== Session Caching =====
     SSL_CTX_set_session_cache_mode(sslCtx, 
@@ -464,7 +612,8 @@ SSLContext::SSLSocket::SSLSocket(SSLContext* ctx, int fd, bool verifyCertificate
         if (ssl_) {
             SSL* ssl = static_cast<SSL*>(ssl_);
             SSL_set_fd(ssl, fd);
-            SSL_set_verify(ssl, verifyCertificate_ ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+            SSL_set_verify(ssl, verifyCertificate_ ? SSL_VERIFY_PEER : SSL_VERIFY_NONE,
+                           verifyCertificate_ ? &IssuerCompletion::verifyCallback : nullptr);
             SSL_set_app_data(ssl, this);
         }
     }
@@ -510,6 +659,17 @@ bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::stri
     
     // Handshake succeeded - now check certificate verification result
     long verifyResult = SSL_get_verify_result(ssl);
+    if (verifyCertificate_ && missingIssuer_ && IssuerCompletion::isMissingIssuer(static_cast<int>(verifyResult))) {
+        // The server left out an intermediate; the handshake only went on so
+        // that it can be downloaded and the whole chain verified here
+        if (IssuerCompletion::complete(ssl, issuerFetcher_)) {
+            SSL_set_verify_result(ssl, X509_V_OK);
+            verifyResult = X509_V_OK;
+        } else {
+            std::cerr << "[SSL] Certificate chain incomplete and its issuer could not be fetched for "
+                      << hostname << std::endl;
+        }
+    }
     switch (verifyResult) {
         case X509_V_OK:
             verifyResult_ = CertVerifyResult::OK;
@@ -564,9 +724,13 @@ int SSLContext::SSLSocket::read(void* buffer, size_t size) {
         switch (err) {
             case SSL_ERROR_WANT_READ:
             case SSL_ERROR_WANT_WRITE:
-                // Non-blocking would need retry, but we're blocking
-                // Return 0 to indicate no data available yet
-                return 0;
+                // The socket's receive timeout (SO_RCVTIMEO, the connect timeout)
+                // ran out while OpenSSL waited for the next record, typically
+                // after a TLS 1.3 session ticket woke poll() before the response
+                // was ready. The connection is still open: this used to return 0,
+                // which callers read as "server closed", so a server slower than
+                // the connect timeout lost its response.
+                return WOULD_BLOCK;
             case SSL_ERROR_ZERO_RETURN:
                 // Clean TLS shutdown - connection closed
                 return 0;
@@ -660,14 +824,15 @@ CertVerifyResult SSLContext::SSLSocket::getVerifyResult() const {
 // =============================================================================
 
 SSLContext& getSSLContext() {
-    static SSLContext instance;
-    static bool initialized = false;
-    
-    if (!initialized) {
-        instance.initialize();
-        initialized = true;
-    }
-    
+    // Initialized inside the static's own initializer, which C++ runs exactly
+    // once even when several loader threads ask at the same time. A separate
+    // "initialized" flag let two threads build the context at once, and one of
+    // them could get SSL objects from a context whose CA store wasn't loaded yet.
+    static SSLContext& instance = [] () -> SSLContext& {
+        static SSLContext ctx;
+        ctx.initialize();
+        return ctx;
+    }();
     return instance;
 }
 

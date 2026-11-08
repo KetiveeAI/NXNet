@@ -15,6 +15,7 @@ set(NETWORKING_SOURCES
     http_request.cpp
     http_response.cpp
     http_response_reader.cpp
+    content_decoding.cpp
     http_cache.cpp
     dns_resolver.cpp
     websocket_client.cpp
@@ -31,6 +32,7 @@ target_include_directories(networking PUBLIC
 # Dependencies
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)    # gzip / deflate response bodies
 
 find_package(CURL REQUIRED)
 
@@ -39,6 +41,7 @@ target_link_libraries(networking
         OpenSSL::SSL 
         OpenSSL::Crypto
         Threads::Threads
+        ZLIB::ZLIB
         CURL::libcurl
 )
 

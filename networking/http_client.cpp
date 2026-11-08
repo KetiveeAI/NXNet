@@ -11,6 +11,7 @@
 
 #include "http_client.hpp"
 #include "http_response_reader.hpp"
+#include "content_decoding.hpp"
 #include "ssl_context.hpp"
 #include "cookie_manager.hpp"
 #include "dns_resolver.hpp"
@@ -43,6 +44,8 @@ static inline int pollSockets(struct pollfd* fds, nfds_t n, int timeoutMs) { ret
 #include <algorithm>
 #include <iostream>
 #include <cstring>
+#include <cerrno>
+#include <vector>
 
 namespace Zepra::Networking {
 
@@ -73,16 +76,27 @@ struct Connection {
 
     // Waits up to timeoutMs for data; >0 bytes, 0 when the peer closed, -1 on error/timeout
     long read(char* buffer, size_t size, int timeoutMs) {
-        // Bytes OpenSSL already decrypted are invisible to poll()
-        if (!(sslSocket && sslSocket->pending() > 0)) {
-            struct pollfd pfd = {};
-            pfd.fd = socket;
-            pfd.events = POLLIN;
-            if (pollSockets(&pfd, 1, timeoutMs) <= 0) return -1;
+        auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            // Bytes OpenSSL already decrypted are invisible to poll()
+            if (!(sslSocket && sslSocket->pending() > 0)) {
+                auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+                if (left.count() <= 0) return -1;
+                struct pollfd pfd = {};
+                pfd.fd = socket;
+                pfd.events = POLLIN;
+                if (pollSockets(&pfd, 1, static_cast<int>(left.count())) <= 0) return -1;
+            }
+            if (sslSocket) {
+                int n = sslSocket->read(buffer, size);
+                // Readable, but no response bytes yet (a TLS 1.3 session ticket):
+                // keep waiting until the read timeout, the connection is open
+                if (n == SSLContext::SSLSocket::WOULD_BLOCK) continue;
+                return n;
+            }
+            long n = ::recv(socket, buffer, static_cast<int>(size), 0);
+            return n < 0 ? -1 : n;
         }
-        if (sslSocket) return sslSocket->read(buffer, size);
-        long n = ::recv(socket, buffer, static_cast<int>(size), 0);
-        return n < 0 ? -1 : n;
     }
 
     bool writeAll(const char* data, size_t len) {
@@ -207,6 +221,201 @@ static std::string resolveLocation(const HttpRequest& request, const std::string
     if (!location.empty() && location[0] == '/') return origin + location;
     std::string path = request.path();
     return origin + path.substr(0, path.rfind('/') + 1) + location;
+}
+
+// =============================================================================
+// Connecting (Happy Eyeballs, RFC 8305)
+// =============================================================================
+
+static void setNonBlocking(int sock, bool on) {
+#ifdef _WIN32
+    u_long mode = on ? 1 : 0;
+    ioctlsocket(static_cast<SOCKET>(sock), FIONBIO, &mode);
+#else
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) fcntl(sock, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
+#endif
+}
+
+static bool connectInProgress() {
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+#else
+    return errno == EINPROGRESS || errno == EINTR;
+#endif
+}
+
+// A new socket for addr with the client's options, its connect() started without
+// blocking; -1 if it failed at once
+static int startConnect(const std::string& addr, int port, int ioTimeoutMs) {
+    bool isIPv6 = addr.find(':') != std::string::npos;
+    struct sockaddr_storage ss = {};
+    socklen_t len = 0;
+    if (isIPv6) {
+        auto* a = reinterpret_cast<struct sockaddr_in6*>(&ss);
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(static_cast<uint16_t>(port));
+        if (inet_pton(AF_INET6, addr.c_str(), &a->sin6_addr) != 1) return -1;
+        len = sizeof(*a);
+    } else {
+        auto* a = reinterpret_cast<struct sockaddr_in*>(&ss);
+        a->sin_family = AF_INET;
+        a->sin_port = htons(static_cast<uint16_t>(port));
+        if (inet_pton(AF_INET, addr.c_str(), &a->sin_addr) != 1) return -1;
+        len = sizeof(*a);
+    }
+
+    int sock = static_cast<int>(::socket(isIPv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0));
+    if (sock < 0) return -1;
+
+    // Blocking reads and writes after connect (TLS handshake, request) stop
+    // after ioTimeoutMs instead of hanging on a silent server
+#ifdef _WIN32
+    // Winsock takes the timeout as a DWORD of milliseconds
+    DWORD timeout = static_cast<DWORD>(ioTimeoutMs);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+    struct timeval timeout;
+    timeout.tv_sec = ioTimeoutMs / 1000;
+    timeout.tv_usec = (ioTimeoutMs % 1000) * 1000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+#ifdef SO_NOSIGPIPE
+    int noSigpipe = 1;
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe));
+#endif
+    // Requests go out in one write; don't hold them back waiting for ACKs
+    int noDelay = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+
+    setNonBlocking(sock, true);
+    if (::connect(sock, reinterpret_cast<struct sockaddr*>(&ss), len) == 0 || connectInProgress()) {
+        return sock;
+    }
+    closeSocket(sock);
+    return -1;
+}
+
+// IPv6 and IPv4 addresses alternated, starting with the family the resolver
+// put first (RFC 8305 section 4)
+std::vector<std::string> interleaveAddressFamilies(const std::vector<std::string>& addresses) {
+    std::vector<std::string> first, second;
+    bool firstIsV6 = !addresses.empty() && addresses[0].find(':') != std::string::npos;
+    for (const auto& a : addresses) {
+        if (std::find(first.begin(), first.end(), a) != first.end() ||
+            std::find(second.begin(), second.end(), a) != second.end()) continue;
+        bool v6 = a.find(':') != std::string::npos;
+        (v6 == firstIsV6 ? first : second).push_back(a);
+    }
+    std::vector<std::string> out;
+    for (size_t i = 0; i < std::max(first.size(), second.size()); ++i) {
+        if (i < first.size()) out.push_back(first[i]);
+        if (i < second.size()) out.push_back(second[i]);
+    }
+    return out;
+}
+
+// Connects to the first address that answers. A new attempt starts every
+// 250 ms (or as soon as one fails) while earlier ones keep going, so a dead
+// IPv6 route or an unreachable address costs a quarter second instead of the
+// whole connect timeout per address. Returns a blocking socket or -1.
+static int connectToAny(const std::vector<std::string>& addresses, int port, int timeoutMs,
+                        std::string& error) {
+    constexpr int ATTEMPT_DELAY_MS = 250;
+    if (timeoutMs <= 0) timeoutMs = 10000;
+    std::vector<std::string> order = interleaveAddressFamilies(addresses);
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+
+    std::vector<int> pending;
+    size_t next = 0;
+    int winner = -1;
+    bool anyRefused = false;
+    auto nextAttemptAt = Clock::now();
+
+    while (winner < 0) {
+        auto now = Clock::now();
+        if (now >= deadline) break;
+        // Start the next address when it's time, or right away if nothing is in flight
+        if (next < order.size() && (now >= nextAttemptAt || pending.empty())) {
+            int sock = startConnect(order[next++], port, timeoutMs);
+            if (sock >= 0) pending.push_back(sock);
+            else anyRefused = true;
+            nextAttemptAt = Clock::now() + std::chrono::milliseconds(ATTEMPT_DELAY_MS);
+            continue;
+        }
+        if (pending.empty()) break;  // every address failed
+
+        auto until = next < order.size() ? std::min(nextAttemptAt, deadline) : deadline;
+        int waitMs = static_cast<int>(std::max<long long>(0,
+            std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count()));
+        std::vector<struct pollfd> fds(pending.size());
+        for (size_t i = 0; i < pending.size(); ++i) {
+            fds[i] = {};
+            fds[i].fd = pending[i];
+            fds[i].events = POLLOUT;
+        }
+        int ready = pollSockets(fds.data(), fds.size(), waitMs);
+        if (ready <= 0) continue;  // time for the next attempt, or the deadline
+
+        std::vector<int> stillPending;
+        for (size_t i = 0; i < fds.size(); ++i) {
+            int sock = pending[i];
+            if (winner >= 0 || fds[i].revents == 0) {
+                if (winner >= 0) closeSocket(sock); else stillPending.push_back(sock);
+                continue;
+            }
+            int soError = 0;
+            socklen_t errLen = sizeof(soError);
+            getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &errLen);
+            if (soError == 0 && (fds[i].revents & POLLOUT)) {
+                winner = sock;
+            } else {
+                anyRefused = true;
+                closeSocket(sock);
+                nextAttemptAt = Clock::now();  // a failure starts the next address at once
+            }
+        }
+        pending.swap(stillPending);
+    }
+
+    for (int sock : pending) closeSocket(sock);
+    if (winner < 0) {
+        error = Clock::now() >= deadline || !anyRefused ? "Connection timed out"
+                                                        : "Connection failed to all resolved IPs";
+        return -1;
+    }
+    setNonBlocking(winner, false);
+    return winner;
+}
+
+// Downloads an intermediate certificate a server left out of its chain (the
+// URL comes from the server's own certificate). One level only: a download
+// that itself needs a missing intermediate is not completed.
+static std::vector<uint8_t> fetchIssuerCertificate(const std::string& url) {
+    static thread_local bool fetching = false;
+    if (fetching) return {};
+    fetching = true;
+    HttpClientConfig config;
+    config.connectTimeoutMs = 5000;
+    config.readTimeoutMs = 5000;
+    config.followRedirects = true;
+    config.maxRedirects = 3;
+    config.useCookies = false;
+    config.verifySsl = true;
+    HttpClient client(config);
+    HttpRequest request(HttpMethod::GET, url);
+    request.setHeader("Accept", "application/pkix-cert, application/pkcs7-mime, */*");
+    HttpResponse response = client.send(request);
+    fetching = false;
+    if (response.hasError() || !response.isSuccess()) {
+        std::cerr << "[HTTPClient] Could not fetch issuer certificate " << url << ": "
+                  << (response.hasError() ? response.error() : std::to_string(response.statusCode())) << std::endl;
+        return {};
+    }
+    return response.body();
 }
 
 // =============================================================================
@@ -339,6 +548,15 @@ private:
                           << " bytes): " << request.url() << std::endl;
             }
 
+            if (const std::string* coding = wire.header("Content-Encoding")) {
+                // Decoded like browsers do; a body that doesn't decode is kept as sent
+                std::string decodeError;
+                if (!decodeContentEncoding(*coding, wire.body, decodeError)) {
+                    std::cerr << "[HTTPClient] Content-Encoding \"" << *coding << "\" not decoded ("
+                              << decodeError << "): " << request.url() << std::endl;
+                }
+            }
+
             fillResponse(wire, response);
             response.setBytesReceived(wire.bytesReceived);
             response.setConnectionReused(reused);
@@ -381,7 +599,7 @@ private:
             reqStream << "Accept-Language: en-US,en;q=0.5\r\n";
         }
         if (!request.hasHeader("Accept-Encoding")) {
-            reqStream << "Accept-Encoding: identity\r\n";  // No compression for now
+            reqStream << "Accept-Encoding: " << kAcceptEncoding << "\r\n";
         }
         if (!request.hasHeader("Connection")) {
             reqStream << "Connection: keep-alive\r\n";
@@ -442,63 +660,11 @@ private:
             return nullptr;
         }
 
-        // Loop over addresses to connect robustly
-        int sock = -1;
-        bool connected = false;
-
-        for (const auto& addrStr : dns.addresses) {
-            bool isIPv6 = addrStr.find(':') != std::string::npos;
-            sock = socket(isIPv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
-            if (sock < 0) continue;
-
-            // Set socket options
-#ifdef _WIN32
-            // Winsock takes the timeout as a DWORD of milliseconds
-            DWORD timeout = static_cast<DWORD>(config_.connectTimeoutMs);
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-#else
-            struct timeval timeout;
-            timeout.tv_sec = config_.connectTimeoutMs / 1000;
-            timeout.tv_usec = (config_.connectTimeoutMs % 1000) * 1000;
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-#endif
-#ifdef SO_NOSIGPIPE
-            int noSigpipe = 1;
-            setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe));
-#endif
-            // Requests go out in one write; don't hold them back waiting for ACKs
-            int noDelay = 1;
-            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-
-            // Connect
-            if (isIPv6) {
-                struct sockaddr_in6 errAddr;
-                memset(&errAddr, 0, sizeof(errAddr));
-                errAddr.sin6_family = AF_INET6;
-                errAddr.sin6_port = htons(port);
-                inet_pton(AF_INET6, addrStr.c_str(), &errAddr.sin6_addr);
-                if (connect(sock, (struct sockaddr*)&errAddr, sizeof(errAddr)) == 0) {
-                    connected = true; break;
-                }
-            } else {
-                struct sockaddr_in errAddr;
-                memset(&errAddr, 0, sizeof(errAddr));
-                errAddr.sin_family = AF_INET;
-                errAddr.sin_port = htons(port);
-                inet_pton(AF_INET, addrStr.c_str(), &errAddr.sin_addr);
-                if (connect(sock, (struct sockaddr*)&errAddr, sizeof(errAddr)) == 0) {
-                    connected = true; break;
-                }
-            }
-            closeSocket(sock);
-            sock = -1;
-        }
-
+        std::string connectError;
+        int sock = connectToAny(dns.addresses, port, config_.connectTimeoutMs, connectError);
         timings.connectMs = msBetween(connectStart, Clock::now());
-        if (!connected || sock < 0) {
-            error = "Connection failed to all resolved IPs";
+        if (sock < 0) {
+            error = connectError;
             return nullptr;
         }
 
@@ -513,6 +679,8 @@ private:
                 error = "Failed to create SSL socket";
                 return nullptr;
             }
+
+            if (config_.verifySsl) conn->sslSocket->setIssuerFetcher(&fetchIssuerCertificate);
 
             auto tlsStart = Clock::now();
             bool handshake = conn->sslSocket->connect(host, host + ":" + std::to_string(port));

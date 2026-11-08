@@ -168,9 +168,28 @@ public:
         bool connect(const std::string& hostname, const std::string& sessionKey = "");
         bool accept();
         
+        /** @brief Returned by read() when no application bytes arrived before the
+         *         socket's receive timeout but the connection is still open:
+         *         poll and read again */
+        static constexpr int WOULD_BLOCK = -2;
+
+        /** @brief >0 bytes read, 0 when the peer closed, WOULD_BLOCK, or -1 on error */
         int read(void* buffer, size_t size);
         int write(const void* buffer, size_t size);
         
+        /**
+         * @brief Downloads a certificate from a URL (an "issuer fetcher")
+         *
+         * Servers sometimes send their certificate without the intermediate
+         * that links it to a trusted root. Browsers then download that
+         * intermediate from the address the certificate names (its Authority
+         * Information Access "CA Issuers" URL). Given a fetcher, connect() does
+         * the same; without one such servers fail verification.
+         * @return the response body (DER, PEM or PKCS#7), empty on failure
+         */
+        using IssuerFetcher = std::function<std::vector<uint8_t>(const std::string& url)>;
+        void setIssuerFetcher(IssuerFetcher fetcher) { issuerFetcher_ = std::move(fetcher); }
+
         /** @brief Decrypted bytes buffered inside OpenSSL (poll() can't see them) */
         size_t pending() const;
         
@@ -181,8 +200,11 @@ public:
         
     private:
         friend struct SessionCacheAccess;
+        friend struct IssuerCompletion;
         
         SSLContext* ctx_;
+        IssuerFetcher issuerFetcher_;
+        bool missingIssuer_ = false;  // verification failed only for a missing intermediate
         int fd_;
         void* ssl_ = nullptr;
         bool verifyCertificate_ = true;

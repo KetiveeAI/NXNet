@@ -14,6 +14,7 @@
 #include <memory>
 #include <functional>
 #include <future>
+#include <vector>
 
 namespace Zepra::Networking {
 
@@ -88,5 +89,9 @@ private:
     HttpClientConfig config_;
     std::unique_ptr<class HttpClientImpl> impl_;
 };
+
+/** @brief IPv6 and IPv4 addresses alternated, starting with the family listed
+ *         first, duplicates dropped (the order connections are tried in) */
+std::vector<std::string> interleaveAddressFamilies(const std::vector<std::string>& addresses);
 
 } // namespace Zepra::Networking
