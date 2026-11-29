@@ -365,13 +365,13 @@ CertificateInfo SSLContext::getCertificateInfo(const std::vector<uint8_t>& certD
     if (!cert) return info;
     
     // Subject
-    X509_NAME* subject = X509_get_subject_name(cert);
+    const X509_NAME* subject = X509_get_subject_name(cert);
     char subjectBuf[256] = {0};
     X509_NAME_oneline(subject, subjectBuf, sizeof(subjectBuf));
     info.subject = subjectBuf;
     
     // Issuer
-    X509_NAME* issuer = X509_get_issuer_name(cert);
+    const X509_NAME* issuer = X509_get_issuer_name(cert);
     char issuerBuf[256] = {0};
     X509_NAME_oneline(issuer, issuerBuf, sizeof(issuerBuf));
     info.issuer = issuerBuf;
