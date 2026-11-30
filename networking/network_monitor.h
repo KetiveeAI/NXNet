@@ -91,6 +91,7 @@ struct NetworkResponse {
     std::string content_type;
     size_t content_length = 0;        // decoded body bytes
     size_t transferred_bytes = 0;     // bytes read off the connection (headers + body); 0 = unknown
+    bool from_cache = false;          // answered by the HTTP cache without a request
     std::chrono::system_clock::time_point end_time;
     double duration_ms = 0;
 
