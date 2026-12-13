@@ -659,16 +659,29 @@ CertVerifyResult SSLContext::SSLSocket::getVerifyResult() const {
 // Global Instance
 // =============================================================================
 
+namespace {
+// OpenSSL frees its global state from an atexit handler unless its first
+// initialization says not to. Threads that outlive main (the update check,
+// page loads) may still be setting up or using TLS then, so OpenSSL is
+// initialized before main runs, without that handler; the process exit
+// gives the memory back
+#ifdef OPENSSL_INIT_NO_ATEXIT
+const bool g_openSslInitialized = [] {
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+    return true;
+}();
+#endif
+}  // namespace
+
 SSLContext& getSSLContext() {
-    static SSLContext instance;
-    static bool initialized = false;
-    
-    if (!initialized) {
-        instance.initialize();
-        initialized = true;
-    }
-    
-    return instance;
+    // Made once even when several threads ask first at the same time, and
+    // never destroyed: a detached thread may use it while the program exits
+    static SSLContext* instance = [] {
+        auto* context = new SSLContext();
+        context->initialize();
+        return context;
+    }();
+    return *instance;
 }
 
 } // namespace Zepra::Networking
