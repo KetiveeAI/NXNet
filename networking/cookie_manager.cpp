@@ -6,6 +6,7 @@
  */
 
 #include "cookie_manager.hpp"
+#include "site.hpp"
 
 #include <sstream>
 #include <algorithm>
@@ -33,6 +34,61 @@ static inline time_t timegm(struct tm* tm) { return _mkgmtime(tm); }
 
 namespace Zepra::Networking {
 
+namespace {
+
+/// RFC 6265bis 5.5: the longest an expiry may lie ahead
+constexpr long long kMaxAgeSeconds = 400LL * 24 * 60 * 60;
+constexpr size_t kMaxNameValueBytes = 4096;
+constexpr size_t kMaxAttributeBytes = 1024;
+
+std::string lowerCase(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+std::string trimmed(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t");
+    if (start == std::string::npos) return "";
+    return s.substr(start, s.find_last_not_of(" \t") - start + 1);
+}
+
+/// The path of a URL, without query and fragment
+std::string pathOfUrl(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "/";
+    size_t start = url.find_first_of("/?#", scheme + 3);
+    if (start == std::string::npos || url[start] != '/') return "/";
+    size_t end = url.find_first_of("?#", start);
+    return url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+/// RFC 6265bis 5.1.4: the path of a cookie that names none
+std::string defaultPath(const std::string& url) {
+    std::string path = pathOfUrl(url);
+    size_t slash = path.rfind('/');
+    return slash == 0 || slash == std::string::npos ? "/" : path.substr(0, slash);
+}
+
+bool isSecureUrl(const std::string& url) {
+    std::string scheme = schemeOfUrl(url);
+    return scheme == "https" || scheme == "wss";
+}
+
+bool startsWithIgnoringCase(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && lowerCase(s.substr(0, prefix.size())) == lowerCase(prefix);
+}
+
+/// Cookies set or read for another site's page or request
+bool isCrossSite(const std::string& url, const CookieContext& context) {
+    return !context.initiator.empty() && !isSameSite(context.initiator, url);
+}
+
+std::string jarKey(const Cookie& cookie) {
+    return cookie.name + "|" + cookie.path + (cookie.hostOnly ? "|host" : "|domain");
+}
+
+} // namespace
+
 // =============================================================================
 // Cookie Implementation
 // =============================================================================
@@ -44,30 +100,15 @@ bool Cookie::isExpired() const {
 
 bool Cookie::matches(const std::string& url, bool isSecure) const {
     if (secure && !isSecure) return false;
-    
-    // Extract domain and path from URL
-    std::string domain;
-    std::string path = "/";
-    
-    size_t start = url.find("://");
-    if (start != std::string::npos) {
-        start += 3;
-        size_t end = url.find('/', start);
-        if (end != std::string::npos) {
-            domain = url.substr(start, end - start);
-            path = url.substr(end);
-        } else {
-            domain = url.substr(start);
-        }
-    }
-    
-    // Remove port from domain
-    size_t portPos = domain.find(':');
-    if (portPos != std::string::npos) {
-        domain = domain.substr(0, portPos);
-    }
-    
-    return matchesDomain(domain) && matchesPath(path);
+    return matchesDomain(hostOfUrl(url)) && matchesPath(pathOfUrl(url));
+}
+
+bool Cookie::allowedFor(const std::string& url, const CookieContext& context) const {
+    if (!matches(url, isSecureUrl(url))) return false;
+    if (httpOnly && context.script) return false;
+    if (sameSite == SameSite::None || !isCrossSite(url, context)) return true;
+    // Cross-site: only a Lax cookie, and only as the user follows a link
+    return sameSite == SameSite::Lax && context.topLevelNavigation && context.safeMethod && !context.script;
 }
 
 bool Cookie::matchesDomain(const std::string& requestDomain) const {
@@ -89,6 +130,7 @@ bool Cookie::matchesDomain(const std::string& requestDomain) const {
     
     // Exact match
     if (reqDomain == cookieDomain) return true;
+    if (hostOnly || isIpAddress(reqDomain)) return false;
     
     // Domain suffix match
     if (reqDomain.length() > cookieDomain.length()) {
@@ -125,7 +167,7 @@ std::string Cookie::toSetCookieString() const {
     std::ostringstream oss;
     oss << name << "=" << value;
     
-    if (!domain.empty()) {
+    if (!domain.empty() && !hostOnly) {
         oss << "; Domain=" << domain;
     }
     if (!path.empty()) {
@@ -153,7 +195,7 @@ std::string Cookie::toSetCookieString() const {
 }
 
 std::string Cookie::toCookieString() const {
-    return name + "=" + value;
+    return name.empty() ? value : name + "=" + value;
 }
 
 // =============================================================================
@@ -165,91 +207,90 @@ Cookie parseCookie(const std::string& setCookieHeader, const std::string& reques
     cookie.creationTime = std::chrono::system_clock::now();
     cookie.lastAccessTime = cookie.creationTime;
     
-    // Extract domain from URL
-    size_t start = requestUrl.find("://");
-    if (start != std::string::npos) {
-        start += 3;
-        size_t end = requestUrl.find('/', start);
-        if (end != std::string::npos) {
-            cookie.domain = requestUrl.substr(start, end - start);
-            cookie.path = requestUrl.substr(end);
-            size_t pathEnd = cookie.path.rfind('/');
-            if (pathEnd != std::string::npos) {
-                cookie.path = cookie.path.substr(0, pathEnd + 1);
-            }
-        } else {
-            cookie.domain = requestUrl.substr(start);
-        }
+    const std::string host = hostOfUrl(requestUrl);
+    if (host.empty()) return cookie;
+    for (unsigned char c : setCookieHeader) {
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return cookie;
     }
     
-    // Remove port from domain
-    size_t portPos = cookie.domain.find(':');
-    if (portPos != std::string::npos) {
-        cookie.domain = cookie.domain.substr(0, portPos);
-    }
-    
-    // Parse header
     std::istringstream iss(setCookieHeader);
     std::string token;
-    bool first = true;
+    std::getline(iss, token, ';');
+    size_t eq = token.find('=');
+    cookie.name = eq == std::string::npos ? "" : trimmed(token.substr(0, eq));
+    cookie.value = trimmed(eq == std::string::npos ? token : token.substr(eq + 1));
+    if (cookie.name.empty() && cookie.value.empty()) return cookie;
+    if (cookie.name.size() + cookie.value.size() > kMaxNameValueBytes) return cookie;
     
+    std::string domain;
+    bool hasPath = false, hasMaxAge = false;
+    cookie.path = defaultPath(requestUrl);
     while (std::getline(iss, token, ';')) {
-        // Trim whitespace
-        size_t fstart = token.find_first_not_of(" \t");
-        size_t fend = token.find_last_not_of(" \t");
-        if (fstart == std::string::npos) continue;
-        token = token.substr(fstart, fend - fstart + 1);
+        eq = token.find('=');
+        const std::string key = lowerCase(trimmed(token.substr(0, eq)));
+        const std::string val = eq == std::string::npos ? "" : trimmed(token.substr(eq + 1));
+        if (val.size() > kMaxAttributeBytes) continue;
         
-        size_t eq = token.find('=');
-        std::string key = (eq != std::string::npos) ? token.substr(0, eq) : token;
-        std::string val = (eq != std::string::npos) ? token.substr(eq + 1) : "";
-        
-        // Lowercase key for comparison
-        std::string keyLower = key;
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), ::tolower);
-        
-        if (first) {
-            cookie.name = key;
-            cookie.value = val;
-            first = false;
+        // The last attribute of a name counts
+        if (key == "domain") {
+            domain = lowerCase(!val.empty() && val[0] == '.' ? val.substr(1) : val);
         }
-        else if (keyLower == "domain") {
-            cookie.domain = val;
+        else if (key == "path") {
+            hasPath = !val.empty() && val[0] == '/';
+            cookie.path = hasPath ? val : defaultPath(requestUrl);
         }
-        else if (keyLower == "path") {
-            cookie.path = val;
-        }
-        else if (keyLower == "expires") {
+        else if (key == "expires" && !hasMaxAge) {   // Max-Age wins over Expires
             struct tm tm = {};
             if (strptime(val.c_str(), "%a, %d %b %Y %H:%M:%S", &tm) ||
                 strptime(val.c_str(), "%a, %d-%b-%Y %H:%M:%S", &tm)) {
-                cookie.expires = std::chrono::system_clock::from_time_t(timegm(&tm));
+                cookie.expires = std::min(std::chrono::system_clock::from_time_t(timegm(&tm)),
+                                          cookie.creationTime + std::chrono::seconds(kMaxAgeSeconds));
                 cookie.persistent = true;
             }
         }
-        else if (keyLower == "max-age") {
-            try {
-                int seconds = std::stoi(val);
-                cookie.expires = std::chrono::system_clock::now() + 
-                                 std::chrono::seconds(seconds);
-                cookie.persistent = true;
-            } catch (...) {}
+        else if (key == "max-age") {
+            size_t digits = val[0] == '-' ? 1 : 0;
+            if (digits == val.size() || val.find_first_not_of("0123456789", digits) != std::string::npos) continue;
+            // Nine digits are past the limit already
+            long long seconds = digits ? 0 : val.size() > 9 ? kMaxAgeSeconds : std::stoll(val);
+            // Zero or less: expired on arrival
+            cookie.expires = seconds > 0 ? cookie.creationTime + std::chrono::seconds(std::min(seconds, kMaxAgeSeconds))
+                                         : std::chrono::system_clock::time_point{};
+            cookie.persistent = hasMaxAge = true;
         }
-        else if (keyLower == "secure") {
+        else if (key == "secure") {
             cookie.secure = true;
         }
-        else if (keyLower == "httponly") {
+        else if (key == "httponly") {
             cookie.httpOnly = true;
         }
-        else if (keyLower == "samesite") {
-            std::string valLower = val;
-            std::transform(valLower.begin(), valLower.end(), valLower.begin(), ::tolower);
-            if (valLower == "strict") cookie.sameSite = SameSite::Strict;
-            else if (valLower == "lax") cookie.sameSite = SameSite::Lax;
-            else if (valLower == "none") cookie.sameSite = SameSite::None;
+        else if (key == "samesite") {
+            const std::string mode = lowerCase(val);
+            cookie.sameSite = mode == "strict" ? SameSite::Strict : mode == "none" ? SameSite::None : SameSite::Lax;
         }
     }
     
+    // The domain: the host itself or a parent of it, but no public suffix
+    cookie.hostOnly = domain.empty() || (domain == host && (isIpAddress(host) || isPublicSuffix(host)));
+    if (!cookie.hostOnly) {
+        Cookie covers;
+        covers.domain = domain;
+        if (isPublicSuffix(domain) || !covers.matchesDomain(host)) return cookie;
+    }
+    
+    if (cookie.secure && !isSecureUrl(requestUrl)) return cookie;
+    if (cookie.sameSite == SameSite::None && !cookie.secure) return cookie;
+    
+    // Name prefixes promise the server how the cookie was set. One without a
+    // name is sent as its bare value, which must not look like a promise.
+    const std::string& promise = cookie.name.empty() ? cookie.value : cookie.name;
+    const bool hostPrefix = startsWithIgnoringCase(promise, "__Host-");
+    if (hostPrefix || startsWithIgnoringCase(promise, "__Secure-")) {
+        if (cookie.name.empty() || !cookie.secure) return cookie;
+        if (hostPrefix && (!domain.empty() || !hasPath || cookie.path != "/")) return cookie;
+    }
+    
+    cookie.domain = cookie.hostOnly ? host : domain;
     return cookie;
 }
 
@@ -343,10 +384,42 @@ CookieManager::~CookieManager() {
     saveToDisk();
 }
 
-void CookieManager::setCookie(const std::string& setCookieHeader, 
-                               const std::string& requestUrl) {
+bool CookieManager::setCookie(const std::string& setCookieHeader, const std::string& requestUrl,
+                              const CookieContext& context) {
     Cookie cookie = parseCookie(setCookieHeader, requestUrl);
-    setCookie(cookie);
+    if (cookie.domain.empty()) return false;
+    if (context.script && cookie.httpOnly) return false;
+    // Another site's page may not plant Lax or Strict cookies, unless the
+    // user is going to this site
+    if (cookie.sameSite != SameSite::None && isCrossSite(requestUrl, context) &&
+        (context.script || !context.topLevelNavigation)) {
+        return false;
+    }
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!cookie.secure && !isSecureUrl(requestUrl)) {
+        // Plain HTTP may not shadow a Secure cookie (RFC 6265bis 5.7 step 16)
+        for (const auto& [domain, domainCookies] : cookies_) {
+            for (const auto& [key, old] : domainCookies) {
+                if (!old.secure || old.name != cookie.name || old.isExpired()) continue;
+                Cookie a = old, b = cookie;
+                a.hostOnly = b.hostOnly = false;
+                if ((a.matchesDomain(cookie.domain) || b.matchesDomain(old.domain)) && old.matchesPath(cookie.path)) {
+                    return false;
+                }
+            }
+        }
+    }
+    auto jar = cookies_.find(cookie.domain);
+    if (jar != cookies_.end()) {
+        auto old = jar->second.find(jarKey(cookie));
+        if (old != jar->second.end() && !old->second.isExpired()) {
+            if (context.script && old->second.httpOnly) return false;
+            cookie.creationTime = old->second.creationTime;
+        }
+    }
+    addCookie(std::move(cookie));
+    return true;
 }
 
 void CookieManager::setCookie(const Cookie& cookie) {
@@ -356,25 +429,29 @@ void CookieManager::setCookie(const Cookie& cookie) {
 
 void CookieManager::addCookie(Cookie cookie) {
     // Validate
-    if (cookie.name.empty() || cookie.domain.empty()) return;
+    if (cookie.domain.empty() || (cookie.name.empty() && cookie.value.empty())) return;
     
-    // Check limits
     auto& domainCookies = cookies_[cookie.domain];
+    const std::string key = jarKey(cookie);
     
-    if (domainCookies.size() >= maxCookiesPerDomain_) {
-        // Remove oldest cookie
-        auto oldest = domainCookies.begin();
-        for (auto it = domainCookies.begin(); it != domainCookies.end(); ++it) {
-            if (it->second.lastAccessTime < oldest->second.lastAccessTime) {
-                oldest = it;
-            }
-        }
-        domainCookies.erase(oldest);
+    // An expired cookie deletes the one it replaces
+    if (cookie.isExpired()) {
+        bool existed = domainCookies.erase(key) > 0;
+        if (existed && changeCallback_) changeCallback_(cookie, true);
+        return;
     }
     
-    // Add or update
-    std::string key = cookie.name + "|" + cookie.path;
-    bool isNew = domainCookies.find(key) == domainCookies.end();
+    if (domainCookies.size() >= maxCookiesPerDomain_ && !domainCookies.count(key)) {
+        // Make room: an expired cookie first, then one without Secure, then
+        // the one longest unused
+        auto rank = [](const Cookie& c) { return c.isExpired() ? 0 : c.secure ? 2 : 1; };
+        auto victim = domainCookies.begin();
+        for (auto it = domainCookies.begin(); it != domainCookies.end(); ++it) {
+            int a = rank(it->second), b = rank(victim->second);
+            if (a < b || (a == b && it->second.lastAccessTime < victim->second.lastAccessTime)) victim = it;
+        }
+        domainCookies.erase(victim);
+    }
     
     domainCookies[key] = cookie;
     
@@ -384,7 +461,7 @@ void CookieManager::addCookie(Cookie cookie) {
     }
 }
 
-std::string CookieManager::getCookiesForUrl(const std::string& url, bool isSecure) {
+std::string CookieManager::getCookiesForUrl(const std::string& url, const CookieContext& context) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     std::vector<Cookie*> matching;
@@ -392,17 +469,16 @@ std::string CookieManager::getCookiesForUrl(const std::string& url, bool isSecur
     
     for (auto& [domain, domainCookies] : cookies_) {
         for (auto& [key, cookie] : domainCookies) {
-            if (cookie.isExpired()) continue;
-            if (cookie.matches(url, isSecure)) {
-                cookie.lastAccessTime = now;
-                matching.push_back(&cookie);
-            }
+            if (cookie.isExpired() || !cookie.allowedFor(url, context)) continue;
+            cookie.lastAccessTime = now;
+            matching.push_back(&cookie);
         }
     }
     
-    // Sort by path length (longer paths first)
+    // Longer paths first, then the older cookie
     std::sort(matching.begin(), matching.end(), [](Cookie* a, Cookie* b) {
-        return a->path.length() > b->path.length();
+        if (a->path.length() != b->path.length()) return a->path.length() > b->path.length();
+        return a->creationTime < b->creationTime;
     });
     
     // Build cookie header
@@ -450,15 +526,16 @@ void CookieManager::deleteCookie(const std::string& domain,
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto it = cookies_.find(domain);
-    if (it != cookies_.end()) {
-        std::string key = name + "|" + path;
-        auto cit = it->second.find(key);
-        if (cit != it->second.end()) {
-            Cookie removed = cit->second;
-            it->second.erase(cit);
-            if (changeCallback_) {
-                changeCallback_(removed, true);
-            }
+    if (it == cookies_.end()) return;
+    for (auto cit = it->second.begin(); cit != it->second.end();) {
+        if (cit->second.name != name || cit->second.path != path) {
+            ++cit;
+            continue;
+        }
+        Cookie removed = std::move(cit->second);
+        cit = it->second.erase(cit);
+        if (changeCallback_) {
+            changeCallback_(removed, true);
         }
     }
 }

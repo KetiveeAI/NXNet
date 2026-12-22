@@ -2,8 +2,9 @@
  * @file cookie_manager.hpp
  * @brief HTTP Cookie management and storage
  * 
- * Implements RFC 6265 cookie handling with secure storage,
- * expiration, domain/path matching, and SameSite support.
+ * RFC 6265bis: which cookies a response or a script may set (domain, public
+ * suffixes, Secure, HttpOnly, SameSite, name prefixes) and which ones a
+ * request or document.cookie gets.
  */
 
 #pragma once
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <mutex>
 #include <functional>
+#include <memory>
 
 namespace Zepra::Networking {
 
@@ -27,12 +29,29 @@ enum class SameSite {
 };
 
 /**
+ * @brief Who asks for cookies, or sets them
+ */
+struct CookieContext {
+    /// The URL of the page the request or script belongs to. Empty for what
+    /// the user started (address bar, reload, bookmark), which counts as
+    /// same-site; so a page's request must always name its page.
+    std::string initiator;
+    /// The request loads a page into a tab: a cross-site one still gets Lax cookies
+    bool topLevelNavigation = false;
+    /// GET, HEAD, OPTIONS or TRACE; a cross-site POST gets no Lax cookies
+    bool safeMethod = true;
+    /// document.cookie: HttpOnly cookies are neither shown nor replaced
+    bool script = false;
+};
+
+/**
  * @brief HTTP Cookie
  */
 struct Cookie {
     std::string name;
     std::string value;
     std::string domain;
+    bool hostOnly = false;    // No Domain attribute: only for that exact host
     std::string path = "/";
     
     std::chrono::system_clock::time_point expires;
@@ -66,6 +85,12 @@ struct Cookie {
     bool matchesPath(const std::string& requestPath) const;
     
     /**
+     * @brief Whether a request to `url` made in `context` may carry this cookie
+     * (RFC 6265bis 5.8.3)
+     */
+    bool allowedFor(const std::string& url, const CookieContext& context) const;
+    
+    /**
      * @brief Serialize to Set-Cookie format
      */
     std::string toSetCookieString() const;
@@ -78,6 +103,9 @@ struct Cookie {
 
 /**
  * @brief Parse Set-Cookie header
+ *
+ * The result has an empty `domain` when the cookie must be ignored: a
+ * malformed one, or one the URL may not set (RFC 6265bis 5.6 and 5.7).
  */
 Cookie parseCookie(const std::string& setCookieHeader, const std::string& requestUrl);
 
@@ -139,20 +167,22 @@ public:
     ~CookieManager();
     
     /**
-     * @brief Set cookie from Set-Cookie header
+     * @brief Set cookie from a Set-Cookie header or, with `context.script`, document.cookie
+     * @return false when the cookie was refused
      */
-    void setCookie(const std::string& setCookieHeader, const std::string& requestUrl);
+    bool setCookie(const std::string& setCookieHeader, const std::string& requestUrl,
+                   const CookieContext& context = {});
     
     /**
-     * @brief Set cookie directly
+     * @brief Set cookie directly, without the checks (the browser's own UI)
      */
     void setCookie(const Cookie& cookie);
     
     /**
      * @brief Get cookies for URL
-     * @return Cookie header value
+     * @return Cookie header value (what document.cookie reads, with `context.script`)
      */
-    std::string getCookiesForUrl(const std::string& url, bool isSecure = true);
+    std::string getCookiesForUrl(const std::string& url, const CookieContext& context = {});
     
     /**
      * @brief Get all cookies for domain
@@ -209,13 +239,10 @@ public:
 private:
     void addCookie(Cookie cookie);
     void removeExpired();
-    std::string extractDomain(const std::string& url) const;
-    std::string extractPath(const std::string& url) const;
-    bool isSecureUrl(const std::string& url) const;
     
     mutable std::mutex mutex_;
     
-    // Domain -> (name+path -> Cookie)
+    // Domain -> (name, path and host-only flag -> Cookie)
     std::unordered_map<std::string, 
         std::unordered_map<std::string, Cookie>> cookies_;
     

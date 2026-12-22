@@ -27,6 +27,7 @@ struct HttpClientConfig {
     bool followRedirects = true;
     bool verifySsl = true;
     bool useCookies = true;
+    CookieContext cookieContext;   // who asks; safeMethod follows the request's method
     std::string userAgent = "Zepra/1.0";
     std::string proxyUrl;
 };
