@@ -222,6 +222,14 @@ public:
     }
 
 private:
+    // The configured context for this hop: a redirected POST may have become a GET
+    CookieContext cookieContext(const HttpRequest& request) const {
+        CookieContext context = config_.cookieContext;
+        HttpMethod method = request.method();
+        context.safeMethod = method == HttpMethod::GET || method == HttpMethod::HEAD || method == HttpMethod::OPTIONS;
+        return context;
+    }
+
     HttpResponse sendFollowingRedirects(const HttpRequest& request, int redirectsLeft) {
         HttpResponse response;
         auto startTime = std::chrono::steady_clock::now();
@@ -231,7 +239,7 @@ private:
         // Handle cookies
         if (config_.useCookies && !response.hasError()) {
             for (const auto& setCookie : response.setCookieHeaders()) {
-                getCookieManager().setCookie(setCookie, request.url());
+                getCookieManager().setCookie(setCookie, request.url(), cookieContext(request));
             }
         }
 
@@ -389,7 +397,7 @@ private:
 
         // Add cookies
         if (config_.useCookies) {
-            std::string cookies = getCookieManager().getCookiesForUrl(request.url(), secure);
+            std::string cookies = getCookieManager().getCookiesForUrl(request.url(), cookieContext(request));
             if (!cookies.empty()) {
                 reqStream << "Cookie: " << cookies << "\r\n";
             }

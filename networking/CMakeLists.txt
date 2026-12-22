@@ -11,6 +11,7 @@ set(NETWORKING_SOURCES
     network/network_monitor.cpp
     ssl_context.cpp
     cookie_manager.cpp
+    site.cpp
     http_client.cpp
     http_request.cpp
     http_response.cpp
