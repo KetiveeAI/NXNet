@@ -31,6 +31,20 @@ struct HttpTimings {
 };
 
 /**
+ * @brief Why a request got no HTTP answer (error pages explain each)
+ */
+enum class NetErrorKind {
+    None,
+    Dns,           ///< the host name did not resolve
+    Connect,       ///< no address accepted the connection
+    Timeout,       ///< connected, but nothing came back in time
+    Tls,           ///< the TLS handshake failed for another reason than the certificate
+    Certificate,   ///< the server's certificate was not accepted (see certError())
+    Protocol,      ///< the answer was not valid HTTP
+    Other
+};
+
+/**
  * @brief HTTP Response
  */
 class HttpResponse {
@@ -99,8 +113,14 @@ public:
     
     // Error
     void setError(const std::string& error) { error_ = error; }
+    void setError(const std::string& error, NetErrorKind kind) { error_ = error; errorKind_ = kind; }
     const std::string& error() const { return error_; }
     bool hasError() const { return !error_.empty(); }
+    NetErrorKind errorKind() const { return error_.empty() ? NetErrorKind::None
+                                          : (errorKind_ == NetErrorKind::None ? NetErrorKind::Other : errorKind_); }
+    /// For NetErrorKind::Certificate: the CertVerifyResult value (ssl_context.hpp), 0 otherwise
+    void setCertError(int result) { certError_ = result; }
+    int certError() const { return certError_; }
     
     // URL (final after redirects)
     void setUrl(const std::string& url) { url_ = url; }
@@ -118,6 +138,8 @@ private:
     size_t bytesReceived_ = 0;
     bool connectionReused_ = false;
     std::string error_;
+    NetErrorKind errorKind_ = NetErrorKind::None;
+    int certError_ = 0;
     std::string url_;
 };
 

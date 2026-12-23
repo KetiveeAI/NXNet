@@ -43,6 +43,12 @@ enum class CertVerifyResult {
     UNKNOWN_ERROR
 };
 
+/// An OpenSSL X509_V_* verification result as a CertVerifyResult
+CertVerifyResult mapVerifyResult(long opensslVerifyResult);
+
+/// A short explanation of `result` for error pages ("the certificate has expired")
+const char* certVerifyResultText(CertVerifyResult result);
+
 /**
  * @brief Certificate information
  */

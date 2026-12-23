@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <chrono>
 #include <mutex>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -123,6 +124,10 @@ public:
 
 /**
  * @brief File-based cookie storage
+ *
+ * Tab-separated lines with every attribute (HttpOnly, SameSite and host-only
+ * included); only persistent cookies are written. The file is replaced
+ * atomically and created readable by its owner only (0600).
  */
 class FileCookieStore : public CookieStore {
 public:
@@ -229,6 +234,16 @@ public:
      * @brief Get cookie count
      */
     size_t count() const;
+
+    /**
+     * @brief Use `store` for saveToDisk/loadFromDisk (loads it now)
+     */
+    void setStore(std::unique_ptr<CookieStore> store);
+
+    /**
+     * @brief Bumped on every change; a saver compares it to skip writing an unchanged jar
+     */
+    uint64_t changeCount() const;
     
     /**
      * @brief Set cookie change callback
@@ -248,6 +263,7 @@ private:
     
     std::unique_ptr<CookieStore> store_;
     CookieChangeCallback changeCallback_;
+    uint64_t changes_ = 0;
     
     size_t maxCookiesPerDomain_ = 50;
     size_t maxTotalCookies_ = 3000;

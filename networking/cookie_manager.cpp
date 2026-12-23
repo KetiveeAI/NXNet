@@ -13,6 +13,14 @@
 #include <cctype>
 #include <fstream>
 #include <ctime>
+#include <cstdio>
+#include <cstring>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 #include <cstring>
@@ -298,24 +306,60 @@ Cookie parseCookie(const std::string& setCookieHeader, const std::string& reques
 // FileCookieStore Implementation
 // =============================================================================
 
+static const char* kCookieFileHeader = "# Zepra cookies v2";
+
 FileCookieStore::FileCookieStore(const std::string& path) : path_(path) {}
 
-bool FileCookieStore::save(const std::vector<Cookie>& cookies) {
-    std::ofstream file(path_);
-    if (!file.is_open()) return false;
-    
-    for (const auto& cookie : cookies) {
-        if (cookie.isExpired()) continue;
-        
-        file << cookie.domain << "\t"
-             << (cookie.domain[0] == '.' ? "TRUE" : "FALSE") << "\t"
-             << cookie.path << "\t"
-             << (cookie.secure ? "TRUE" : "FALSE") << "\t"
-             << std::chrono::system_clock::to_time_t(cookie.expires) << "\t"
-             << cookie.name << "\t"
-             << cookie.value << "\n";
+static const char* sameSiteName(SameSite s) {
+    switch (s) {
+        case SameSite::Strict: return "strict";
+        case SameSite::None: return "none";
+        default: return "lax";
     }
-    
+}
+
+bool FileCookieStore::save(const std::vector<Cookie>& cookies) {
+    std::string text = std::string(kCookieFileHeader) + "\n";
+    for (const auto& cookie : cookies) {
+        // Session cookies end with the browser session
+        if (!cookie.persistent || cookie.isExpired() || cookie.domain.empty()) continue;
+        text += cookie.domain + "\t" + (cookie.hostOnly ? "TRUE" : "FALSE") + "\t" + cookie.path + "\t" +
+                (cookie.secure ? "TRUE" : "FALSE") + "\t" + (cookie.httpOnly ? "TRUE" : "FALSE") + "\t" +
+                sameSiteName(cookie.sameSite) + "\t" +
+                std::to_string(static_cast<long long>(std::chrono::system_clock::to_time_t(cookie.expires))) + "\t" +
+                cookie.name + "\t" + cookie.value + "\n";
+    }
+
+    std::string tmp = path_ + ".tmp";
+#ifdef _WIN32
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) return false;
+        file << text;
+        if (!file.good()) return false;
+    }
+    std::remove(path_.c_str());
+#else
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    ::fchmod(fd, 0600);   // an older temp file may have had wider permissions
+    size_t off = 0;
+    while (off < text.size()) {
+        ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    ::fsync(fd);
+    ::close(fd);
+#endif
+    if (std::rename(tmp.c_str(), path_.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -326,39 +370,46 @@ std::vector<Cookie> FileCookieStore::load() {
     if (!file.is_open()) return cookies;
     
     std::string line;
+    if (!std::getline(file, line) || line != kCookieFileHeader) return cookies;   // unknown format
     while (std::getline(file, line)) {
         if (line.empty() || line[0] == '#') continue;
         
         std::istringstream iss(line);
-        std::string domain, domainFlag, path, secureFlag, expiresStr, name, value;
+        std::string domain, hostOnly, path, secureFlag, httpOnly, sameSite, expiresStr, name, value;
         
         if (std::getline(iss, domain, '\t') &&
-            std::getline(iss, domainFlag, '\t') &&
+            std::getline(iss, hostOnly, '\t') &&
             std::getline(iss, path, '\t') &&
             std::getline(iss, secureFlag, '\t') &&
+            std::getline(iss, httpOnly, '\t') &&
+            std::getline(iss, sameSite, '\t') &&
             std::getline(iss, expiresStr, '\t') &&
             std::getline(iss, name, '\t') &&
             std::getline(iss, value)) {
             
             Cookie cookie;
             cookie.domain = domain;
-            cookie.path = path;
+            cookie.hostOnly = hostOnly == "TRUE";
+            cookie.path = path.empty() ? "/" : path;
             cookie.secure = (secureFlag == "TRUE");
+            cookie.httpOnly = httpOnly == "TRUE";
+            cookie.sameSite = sameSite == "strict" ? SameSite::Strict
+                            : sameSite == "none"   ? SameSite::None
+                                                   : SameSite::Lax;
             cookie.name = name;
             cookie.value = value;
-            
             try {
-                time_t expires = std::stol(expiresStr);
+                time_t expires = static_cast<time_t>(std::stoll(expiresStr));
                 cookie.expires = std::chrono::system_clock::from_time_t(expires);
                 cookie.persistent = true;
-            } catch (...) {}
+            } catch (...) {
+                continue;
+            }
             
             cookie.creationTime = std::chrono::system_clock::now();
             cookie.lastAccessTime = cookie.creationTime;
             
-            if (!cookie.isExpired()) {
-                cookies.push_back(cookie);
-            }
+            if (!cookie.isExpired() && !cookie.domain.empty()) cookies.push_back(cookie);
         }
     }
     
@@ -366,7 +417,7 @@ std::vector<Cookie> FileCookieStore::load() {
 }
 
 void FileCookieStore::clear() {
-    std::ofstream file(path_, std::ios::trunc);
+    std::remove(path_.c_str());
 }
 
 // =============================================================================
@@ -437,6 +488,7 @@ void CookieManager::addCookie(Cookie cookie) {
     // An expired cookie deletes the one it replaces
     if (cookie.isExpired()) {
         bool existed = domainCookies.erase(key) > 0;
+        if (existed) changes_++;
         if (existed && changeCallback_) changeCallback_(cookie, true);
         return;
     }
@@ -454,6 +506,7 @@ void CookieManager::addCookie(Cookie cookie) {
     }
     
     domainCookies[key] = cookie;
+    changes_++;
     
     // Callback
     if (changeCallback_) {
@@ -534,6 +587,7 @@ void CookieManager::deleteCookie(const std::string& domain,
         }
         Cookie removed = std::move(cit->second);
         cit = it->second.erase(cit);
+        changes_++;
         if (changeCallback_) {
             changeCallback_(removed, true);
         }
@@ -542,12 +596,13 @@ void CookieManager::deleteCookie(const std::string& domain,
 
 void CookieManager::deleteCookiesForDomain(const std::string& domain) {
     std::lock_guard<std::mutex> lock(mutex_);
-    cookies_.erase(domain);
+    if (cookies_.erase(domain)) changes_++;
 }
 
 void CookieManager::deleteAllCookies() {
     std::lock_guard<std::mutex> lock(mutex_);
     cookies_.clear();
+    changes_++;
 }
 
 void CookieManager::deleteExpiredCookies() {
@@ -576,10 +631,21 @@ bool CookieManager::loadFromDisk() {
     if (!store_) return false;
     
     std::vector<Cookie> loaded = store_->load();
+    std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& cookie : loaded) {
         addCookie(cookie);
     }
     return true;
+}
+
+void CookieManager::setStore(std::unique_ptr<CookieStore> store) {
+    store_ = std::move(store);
+    loadFromDisk();
+}
+
+uint64_t CookieManager::changeCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return changes_;
 }
 
 size_t CookieManager::count() const {

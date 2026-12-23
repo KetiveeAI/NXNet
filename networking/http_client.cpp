@@ -14,6 +14,7 @@
 #include "ssl_context.hpp"
 #include "cookie_manager.hpp"
 #include "dns_resolver.hpp"
+#include "hsts_store.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -230,11 +231,30 @@ private:
         return context;
     }
 
-    HttpResponse sendFollowingRedirects(const HttpRequest& request, int redirectsLeft) {
+    HttpResponse sendFollowingRedirects(const HttpRequest& original, int redirectsLeft) {
         HttpResponse response;
         auto startTime = std::chrono::steady_clock::now();
 
+        // A known HSTS host is only ever asked over https
+        const HttpRequest* requestPtr = &original;
+        HttpRequest upgraded;
+        if (config_.useHsts) {
+            std::string secureUrl = getHstsStore().upgradeUrl(original.url(), hstsNow());
+            if (secureUrl != original.url()) {
+                upgraded = original;
+                upgraded.setUrl(secureUrl);
+                requestPtr = &upgraded;
+            }
+        }
+        const HttpRequest& request = *requestPtr;
+
         exchange(request, response);
+
+        // Strict-Transport-Security counts only over https (RFC 6797 section 8.1)
+        if (config_.useHsts && !response.hasError() && request.isSecure() &&
+            response.hasHeader("Strict-Transport-Security")) {
+            getHstsStore().noteHeader(request.host(), response.header("Strict-Transport-Security"), hstsNow());
+        }
 
         // Handle cookies
         if (config_.useCookies && !response.hasError()) {
@@ -301,10 +321,13 @@ private:
             if (attempt == 0) conn = getConnectionPool().take(key);
             if (!conn) {
                 std::string error;
-                conn = openConnection(host, port, secure, error, timings);
+                NetErrorKind kind = NetErrorKind::Other;
+                int certError = 0;
+                conn = openConnection(host, port, secure, error, timings, kind, certError);
                 if (!conn) {
                     response.setTimings(timings);
-                    response.setError(error);
+                    response.setError(error, kind);
+                    response.setCertError(certError);
                     return;
                 }
                 conn->key = key;
@@ -339,7 +362,11 @@ private:
             response.setTimings(timings);
             if (!ok) {
                 if (reused && wire.bytesReceived == 0) continue;
-                response.setError("Invalid response: " + wire.error);
+                if (wire.bytesReceived == 0) {
+                    response.setError("No response from the server", NetErrorKind::Timeout);
+                } else {
+                    response.setError("Invalid response: " + wire.error, NetErrorKind::Protocol);
+                }
                 return;
             }
             if (!wire.complete) {
@@ -427,7 +454,8 @@ private:
 
     // A new connection; fills the DNS, connect and TLS phases of `timings`
     std::unique_ptr<Connection> openConnection(const std::string& host, int port, bool secure,
-                                               std::string& error, HttpTimings& timings) {
+                                               std::string& error, HttpTimings& timings,
+                                               NetErrorKind& kind, int& certError) {
 #if !defined(_WIN32) && !defined(SO_NOSIGPIPE)
         // TLS writes go through OpenSSL's write(), which MSG_NOSIGNAL can't reach:
         // a server closing a kept-alive connection must not kill the process
@@ -447,6 +475,7 @@ private:
         timings.dnsMs = msBetween(dnsStart, connectStart);
         if (!dns.success || dns.addresses.empty()) {
             error = "DNS resolution failed: " + dns.error;
+            kind = NetErrorKind::Dns;
             return nullptr;
         }
 
@@ -507,6 +536,7 @@ private:
         timings.connectMs = msBetween(connectStart, Clock::now());
         if (!connected || sock < 0) {
             error = "Connection failed to all resolved IPs";
+            kind = NetErrorKind::Connect;
             return nullptr;
         }
 
@@ -526,7 +556,15 @@ private:
             bool handshake = conn->sslSocket->connect(host, host + ":" + std::to_string(port));
             timings.tlsMs = msBetween(tlsStart, Clock::now());
             if (!handshake) {
-                error = "SSL handshake failed";
+                CertVerifyResult cert = conn->sslSocket->getVerifyResult();
+                if (config_.verifySsl && cert != CertVerifyResult::OK && cert != CertVerifyResult::UNKNOWN_ERROR) {
+                    error = std::string("Certificate not accepted: ") + certVerifyResultText(cert);
+                    kind = NetErrorKind::Certificate;
+                    certError = static_cast<int>(cert);
+                } else {
+                    error = "SSL handshake failed";
+                    kind = NetErrorKind::Tls;
+                }
                 return nullptr;
             }
         }

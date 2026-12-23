@@ -474,6 +474,46 @@ SSLContext::SSLSocket::~SSLSocket() {
     close();
 }
 
+CertVerifyResult mapVerifyResult(long result) {
+    switch (result) {
+        case X509_V_OK: return CertVerifyResult::OK;
+        case X509_V_ERR_CERT_HAS_EXPIRED:
+        case X509_V_ERR_CRL_HAS_EXPIRED: return CertVerifyResult::EXPIRED;
+        case X509_V_ERR_CERT_NOT_YET_VALID:
+        case X509_V_ERR_CRL_NOT_YET_VALID: return CertVerifyResult::NOT_YET_VALID;
+        case X509_V_ERR_CERT_REVOKED: return CertVerifyResult::REVOKED;
+        case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+        case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: return CertVerifyResult::SELF_SIGNED;
+        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+        case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: return CertVerifyResult::UNTRUSTED_ROOT;
+#ifdef X509_V_ERR_HOSTNAME_MISMATCH
+        case X509_V_ERR_HOSTNAME_MISMATCH: return CertVerifyResult::HOSTNAME_MISMATCH;
+#endif
+        case X509_V_ERR_CERT_CHAIN_TOO_LONG:
+        case X509_V_ERR_PATH_LENGTH_EXCEEDED: return CertVerifyResult::CHAIN_TOO_LONG;
+        case X509_V_ERR_INVALID_CA: return CertVerifyResult::INVALID_CA;
+        case X509_V_ERR_INVALID_PURPOSE: return CertVerifyResult::INVALID_PURPOSE;
+        default: return CertVerifyResult::UNKNOWN_ERROR;
+    }
+}
+
+const char* certVerifyResultText(CertVerifyResult result) {
+    switch (result) {
+        case CertVerifyResult::OK: return "certificate valid";
+        case CertVerifyResult::EXPIRED: return "the certificate has expired";
+        case CertVerifyResult::NOT_YET_VALID: return "the certificate is not valid yet";
+        case CertVerifyResult::REVOKED: return "the certificate has been revoked";
+        case CertVerifyResult::UNTRUSTED_ROOT: return "the certificate is not issued by a trusted authority";
+        case CertVerifyResult::HOSTNAME_MISMATCH: return "the certificate is for a different site";
+        case CertVerifyResult::SELF_SIGNED: return "the certificate is self-signed";
+        case CertVerifyResult::CHAIN_TOO_LONG: return "the certificate chain is too long";
+        case CertVerifyResult::INVALID_CA: return "an issuer in the chain is not a certificate authority";
+        case CertVerifyResult::INVALID_PURPOSE: return "the certificate is not for web servers";
+        default: return "the certificate could not be verified";
+    }
+}
+
 bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::string& sessionKey) {
     if (!ssl_) return false;
 
@@ -498,47 +538,27 @@ bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::stri
 
     // Perform TLS handshake
     int result = SSL_connect(ssl);
+    // The verification result explains a refused certificate (expired, wrong
+    // host, unknown issuer), whether or not the handshake went through
+    verifyResult_ = mapVerifyResult(SSL_get_verify_result(ssl));
     if (result != 1) {
         int err = SSL_get_error(ssl, result);
         unsigned long errCode = ERR_get_error();
         char errBuf[256];
         ERR_error_string_n(errCode, errBuf, sizeof(errBuf));
-        std::cerr << "[SSL] Handshake failed: " << errBuf << " (err=" << err << ")" << std::endl;
-        verifyResult_ = CertVerifyResult::UNKNOWN_ERROR;
+        std::cerr << "[SSL] Handshake failed with " << hostname << ": " << errBuf << " (err=" << err;
+        if (verifyResult_ != CertVerifyResult::OK) std::cerr << ", " << certVerifyResultText(verifyResult_);
+        std::cerr << ")" << std::endl;
+        // A handshake that failed before the certificate was checked
+        if (verifyResult_ == CertVerifyResult::OK) verifyResult_ = CertVerifyResult::UNKNOWN_ERROR;
         return false;
     }
     
-    // Handshake succeeded - now check certificate verification result
-    long verifyResult = SSL_get_verify_result(ssl);
-    switch (verifyResult) {
-        case X509_V_OK:
-            verifyResult_ = CertVerifyResult::OK;
-            break;
-        case X509_V_ERR_CERT_HAS_EXPIRED:
-            verifyResult_ = CertVerifyResult::EXPIRED;
-            break;
-        case X509_V_ERR_CERT_NOT_YET_VALID:
-            verifyResult_ = CertVerifyResult::NOT_YET_VALID;
-            break;
-        case X509_V_ERR_CERT_REVOKED:
-            verifyResult_ = CertVerifyResult::REVOKED;
-            break;
-        case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
-        case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
-            verifyResult_ = CertVerifyResult::SELF_SIGNED;
-            break;
-        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
-            verifyResult_ = CertVerifyResult::UNTRUSTED_ROOT;
-            break;
-        default:
-            verifyResult_ = CertVerifyResult::UNKNOWN_ERROR;
-    }
-    
-    // If verification is disabled (verify_ssl=false), return true regardless of cert result
-    // The handshake itself succeeded - we just might not trust the certificate
+    // With verification off (only a caller that asks for it, never the
+    // browser), a completed handshake is enough
     if (!verifyCertificate_) {
         if (verifyResult_ != CertVerifyResult::OK) {
-            std::cout << "[SSL] Certificate verification skipped (verify_ssl=false), result=" 
+            std::cerr << "[SSL] Certificate verification skipped, result=" 
                       << static_cast<int>(verifyResult_) << std::endl;
         }
         return true;  // SSL connection established, verification bypassed

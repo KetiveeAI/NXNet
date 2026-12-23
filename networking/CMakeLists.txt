@@ -19,8 +19,11 @@ set(NETWORKING_SOURCES
     http_cache.cpp
     dns_resolver.cpp
     websocket_client.cpp
-    resource_loader.cpp
+    idn.cpp
+    hsts_store.cpp
 )
+# resource_loader.cpp (libcurl, with certificate checks turned off) is not built:
+# every request goes through HttpClient, which verifies TLS
 
 add_library(networking STATIC ${NETWORKING_SOURCES})
 
@@ -33,14 +36,11 @@ target_include_directories(networking PUBLIC
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
-find_package(CURL REQUIRED)
-
 target_link_libraries(networking 
     PUBLIC 
         OpenSSL::SSL 
         OpenSSL::Crypto
         Threads::Threads
-        CURL::libcurl
 )
 
 if(WIN32)

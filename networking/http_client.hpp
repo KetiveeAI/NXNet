@@ -26,8 +26,9 @@ struct HttpClientConfig {
     int maxRedirects = 10;
     bool followRedirects = true;
     bool verifySsl = true;
-    bool useCookies = true;
-    CookieContext cookieContext;   // who asks; safeMethod follows the request's method
+    bool useCookies = true;          ///< send and store cookies (credentials)
+    CookieContext cookieContext;     ///< who asks; safeMethod follows the request's method
+    bool useHsts = true;             ///< upgrade http to https for HSTS hosts, and learn new ones
     std::string userAgent = "Zepra/1.0";
     std::string proxyUrl;
 };

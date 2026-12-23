@@ -73,8 +73,8 @@ ResourceResponse ResourceLoader::loadUrl(const std::string& url) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "ZepraBrowser/1.0");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L); // Follow redirects
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L); // For dev ease (disable in prod!)
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L); // Certificates are always verified
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);       // 10s timeout
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, &errorBuffer[0]);
     
