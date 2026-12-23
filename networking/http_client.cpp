@@ -14,6 +14,7 @@
 #include "ssl_context.hpp"
 #include "cookie_manager.hpp"
 #include "dns_resolver.hpp"
+#include "hsts_store.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -218,7 +219,7 @@ public:
     HttpClientImpl(HttpClientConfig& config) : config_(config) {}
 
     HttpResponse send(const HttpRequest& request) {
-        return sendFollowingRedirects(request, config_.maxRedirects);
+        return sendFollowingRedirects(request, config_.maxRedirects, config_.useCookies);
     }
 
 private:
@@ -230,14 +231,34 @@ private:
         return context;
     }
 
-    HttpResponse sendFollowingRedirects(const HttpRequest& request, int redirectsLeft) {
+    // `cookies`: send and store them on this hop (config_.useCookies, unless a redirect hook turned them off)
+    HttpResponse sendFollowingRedirects(const HttpRequest& original, int redirectsLeft, bool cookies) {
         HttpResponse response;
         auto startTime = std::chrono::steady_clock::now();
 
-        exchange(request, response);
+        // A known HSTS host is only ever asked over https
+        const HttpRequest* requestPtr = &original;
+        HttpRequest upgraded;
+        if (config_.useHsts) {
+            std::string secureUrl = getHstsStore().upgradeUrl(original.url(), hstsNow());
+            if (secureUrl != original.url()) {
+                upgraded = original;
+                upgraded.setUrl(secureUrl);
+                requestPtr = &upgraded;
+            }
+        }
+        const HttpRequest& request = *requestPtr;
+
+        exchange(request, response, cookies);
+
+        // Strict-Transport-Security counts only over https (RFC 6797 section 8.1)
+        if (config_.useHsts && !response.hasError() && request.isSecure() &&
+            response.hasHeader("Strict-Transport-Security")) {
+            getHstsStore().noteHeader(request.host(), response.header("Strict-Transport-Security"), hstsNow());
+        }
 
         // Handle cookies
-        if (config_.useCookies && !response.hasError()) {
+        if (cookies && !response.hasError()) {
             for (const auto& setCookie : response.setCookieHeaders()) {
                 getCookieManager().setCookie(setCookie, request.url(), cookieContext(request));
             }
@@ -248,16 +269,38 @@ private:
             !response.location().empty() && redirectsLeft > 0) {
             std::string target = resolveLocation(request, response.location());
             int code = response.statusCode();
+            const bool keepMethod = code == 307 || code == 308;
+            bool nextCookies = cookies;
+            if (config_.onRedirect) {
+                // The caller's policy for this hop: where it may go, with what
+                RedirectHop hop;
+                hop.fromUrl = request.url();
+                hop.toUrl = target;
+                hop.status = code;
+                hop.method = keepMethod ? request.method() : HttpMethod::GET;
+                hop.keepsHeaders = keepMethod && originOf(target) == originOf(request.url());
+                hop.sendCookies = cookies;
+                if (!config_.onRedirect(hop)) {
+                    HttpResponse blocked;
+                    blocked.setUrl(target);
+                    blocked.setError(hop.blockReason.empty() ? "Redirect to " + target + " was blocked"
+                                                             : hop.blockReason);
+                    blocked.setTimingMs(msBetween(startTime, Clock::now()));
+                    return blocked;
+                }
+                target = hop.toUrl;
+                nextCookies = cookies && hop.sendCookies;
+            }
             HttpResponse final;
-            if ((code == 307 || code == 308) && originOf(target) == originOf(request.url())) {
+            if (keepMethod && originOf(target) == originOf(request.url())) {
                 // Same method and body; headers only stay within the same origin
                 HttpRequest next = request;
                 next.setUrl(target);
-                final = sendFollowingRedirects(next, redirectsLeft - 1);
+                final = sendFollowingRedirects(next, redirectsLeft - 1, nextCookies);
             } else {
-                HttpRequest next(code == 307 || code == 308 ? request.method() : HttpMethod::GET, target);
-                if (code == 307 || code == 308) next.setBody(request.body());
-                final = sendFollowingRedirects(next, redirectsLeft - 1);
+                HttpRequest next(keepMethod ? request.method() : HttpMethod::GET, target);
+                if (keepMethod) next.setBody(request.body());
+                final = sendFollowingRedirects(next, redirectsLeft - 1, nextCookies);
             }
             // The timings describe the final hop; this hop counts as redirect time
             double total = msBetween(startTime, Clock::now());
@@ -276,7 +319,7 @@ private:
     }
 
     // One request/response on a pooled or new connection
-    void exchange(const HttpRequest& request, HttpResponse& response) {
+    void exchange(const HttpRequest& request, HttpResponse& response, bool cookies) {
         std::string invalid;
         if (!request.validate(invalid)) {
             response.setError(invalid);
@@ -288,7 +331,7 @@ private:
         std::string key = (secure ? "https://" : "http://") + host + ":" + std::to_string(port) +
                           (secure && !config_.verifySsl ? "#noverify" : "");
         HttpHeaderList sentHeaders;
-        std::string requestBytes = buildRequest(request, host, port, secure, sentHeaders);
+        std::string requestBytes = buildRequest(request, host, port, secure, sentHeaders, cookies);
         response.setRequestHeaders(std::move(sentHeaders));
         bool headRequest = request.method() == HttpMethod::HEAD;
         int readTimeoutMs = config_.readTimeoutMs > 0 ? config_.readTimeoutMs : 30000;
@@ -301,10 +344,13 @@ private:
             if (attempt == 0) conn = getConnectionPool().take(key);
             if (!conn) {
                 std::string error;
-                conn = openConnection(host, port, secure, error, timings);
+                NetErrorKind kind = NetErrorKind::Other;
+                int certError = 0;
+                conn = openConnection(host, port, secure, error, timings, kind, certError);
                 if (!conn) {
                     response.setTimings(timings);
-                    response.setError(error);
+                    response.setError(error, kind);
+                    response.setCertError(certError);
                     return;
                 }
                 conn->key = key;
@@ -339,7 +385,11 @@ private:
             response.setTimings(timings);
             if (!ok) {
                 if (reused && wire.bytesReceived == 0) continue;
-                response.setError("Invalid response: " + wire.error);
+                if (wire.bytesReceived == 0) {
+                    response.setError("No response from the server", NetErrorKind::Timeout);
+                } else {
+                    response.setError("Invalid response: " + wire.error, NetErrorKind::Protocol);
+                }
                 return;
             }
             if (!wire.complete) {
@@ -358,7 +408,7 @@ private:
 
     // The request's bytes; `sent` gets its header lines in the order written
     std::string buildRequest(const HttpRequest& request, const std::string& host, int port, bool secure,
-                             HttpHeaderList& sent) {
+                             HttpHeaderList& sent, bool cookies) {
         std::ostringstream reqStream;
         std::string pathAndQuery = request.path();
         if (pathAndQuery.empty()) pathAndQuery = "/";  // Use / for empty path
@@ -396,7 +446,7 @@ private:
         }
 
         // Add cookies
-        if (config_.useCookies) {
+        if (cookies) {
             std::string cookies = getCookieManager().getCookiesForUrl(request.url(), cookieContext(request));
             if (!cookies.empty()) {
                 reqStream << "Cookie: " << cookies << "\r\n";
@@ -427,7 +477,8 @@ private:
 
     // A new connection; fills the DNS, connect and TLS phases of `timings`
     std::unique_ptr<Connection> openConnection(const std::string& host, int port, bool secure,
-                                               std::string& error, HttpTimings& timings) {
+                                               std::string& error, HttpTimings& timings,
+                                               NetErrorKind& kind, int& certError) {
 #if !defined(_WIN32) && !defined(SO_NOSIGPIPE)
         // TLS writes go through OpenSSL's write(), which MSG_NOSIGNAL can't reach:
         // a server closing a kept-alive connection must not kill the process
@@ -447,6 +498,7 @@ private:
         timings.dnsMs = msBetween(dnsStart, connectStart);
         if (!dns.success || dns.addresses.empty()) {
             error = "DNS resolution failed: " + dns.error;
+            kind = NetErrorKind::Dns;
             return nullptr;
         }
 
@@ -507,6 +559,7 @@ private:
         timings.connectMs = msBetween(connectStart, Clock::now());
         if (!connected || sock < 0) {
             error = "Connection failed to all resolved IPs";
+            kind = NetErrorKind::Connect;
             return nullptr;
         }
 
@@ -526,7 +579,15 @@ private:
             bool handshake = conn->sslSocket->connect(host, host + ":" + std::to_string(port));
             timings.tlsMs = msBetween(tlsStart, Clock::now());
             if (!handshake) {
-                error = "SSL handshake failed";
+                CertVerifyResult cert = conn->sslSocket->getVerifyResult();
+                if (config_.verifySsl && cert != CertVerifyResult::OK && cert != CertVerifyResult::UNKNOWN_ERROR) {
+                    error = std::string("Certificate not accepted: ") + certVerifyResultText(cert);
+                    kind = NetErrorKind::Certificate;
+                    certError = static_cast<int>(cert);
+                } else {
+                    error = "SSL handshake failed";
+                    kind = NetErrorKind::Tls;
+                }
                 return nullptr;
             }
         }

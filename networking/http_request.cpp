@@ -6,6 +6,7 @@
  */
 
 #include "http_request.hpp"
+#include "idn.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -112,13 +113,14 @@ bool equalsIgnoreCase(const std::string& a, const std::string& b) {
 
 } // namespace
 
-HttpRequest::HttpRequest(const std::string& url) : url_(url) {}
+// A non-ASCII host goes on the wire (DNS, Host, SNI) in its xn-- form
+HttpRequest::HttpRequest(const std::string& url) : url_(Idn::asciiUrl(url)) {}
 
 HttpRequest::HttpRequest(HttpMethod method, const std::string& url)
-    : url_(url), method_(method) {}
+    : url_(Idn::asciiUrl(url)), method_(method) {}
 
 void HttpRequest::setUrl(const std::string& url) {
-    url_ = url;
+    url_ = Idn::asciiUrl(url);
 }
 
 std::string HttpRequest::methodString() const {
