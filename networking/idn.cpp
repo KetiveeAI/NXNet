@@ -202,19 +202,39 @@ Script scriptOf(uint32_t cp) {
     return Other;
 }
 
-// Cyrillic letters drawn like Latin ones: a label made only of these reads as Latin
+// Cyrillic letters drawn like Latin ones (the whole-script confusables of
+// Unicode TR 39, as Chromium lists them): a label made only of these reads as Latin
 bool isLatinLookalikeCyrillic(uint32_t cp) {
     switch (cp) {
-        case 0x0430: case 0x0435: case 0x043E: case 0x0440: case 0x0441: case 0x0443: case 0x0445:
-        case 0x0456: case 0x0458: case 0x0455: case 0x0501: case 0x04CF: case 0x04AF: case 0x04BB:
+        case 0x0430: /* а */ case 0x0433: /* г */ case 0x0435: /* е */ case 0x043E: /* о */
+        case 0x043F: /* п */ case 0x0440: /* р */ case 0x0441: /* с */ case 0x0443: /* у */
+        case 0x0445: /* х */ case 0x044A: /* ъ */ case 0x044B: /* ы */ case 0x044C: /* ь */
+        case 0x044E: /* ю */ case 0x0455: /* ѕ */ case 0x0456: /* і */ case 0x0458: /* ј */
+        case 0x0461: /* ѡ */ case 0x0475: /* ѵ */ case 0x04AF: /* ү */ case 0x04BB: /* һ */
+        case 0x04BD: /* ҽ */ case 0x04CF: /* ӏ */ case 0x0501: /* ԁ */ case 0x050D: /* ԍ */
+        case 0x0517: /* ԗ */ case 0x051B: /* ԛ */ case 0x051D: /* ԝ */ case 0x042C: /* Ь */
             return true;
         default:
             return false;
     }
 }
 
-// A Unicode label the address bar may show as such
-bool labelIsSafeToShow(const std::vector<uint32_t>& cps) {
+// Greek letters drawn like Latin ones
+bool isLatinLookalikeGreek(uint32_t cp) {
+    switch (cp) {
+        case 0x03B1: /* α */ case 0x03B5: /* ε */ case 0x03B7: /* η */ case 0x03B9: /* ι */
+        case 0x03BA: /* κ */ case 0x03BD: /* ν */ case 0x03BF: /* ο */ case 0x03C1: /* ρ */
+        case 0x03C4: /* τ */ case 0x03C5: /* υ */ case 0x03C7: /* χ */ case 0x03C9: /* ω */
+        case 0x03F2: /* ϲ */ case 0x03F3: /* ϳ */
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A Unicode label the address bar may show as such. `tld`: the script of
+// the name's last label (a Cyrillic name under .рф is not posing as Latin)
+bool labelIsSafeToShow(const std::vector<uint32_t>& cps, Script tld) {
     Script main = Common;
     bool cjk = false;          // Han, Kana and Hangul mix in Japanese and Korean names
     bool onlyLookalikes = true;
@@ -231,9 +251,25 @@ bool labelIsSafeToShow(const std::vector<uint32_t>& cps) {
         else if (main != s && !(main == Latin && s == Han)) return false;
         if (s == Han && main == Latin) main = Han;
         if (s == Cyrillic && !isLatinLookalikeCyrillic(cp)) onlyLookalikes = false;
+        else if (s == Greek && !isLatinLookalikeGreek(cp)) onlyLookalikes = false;
+        else if (s != Cyrillic && s != Greek) onlyLookalikes = false;
     }
-    if (main == Cyrillic && onlyLookalikes) return false;
+    if ((main == Cyrillic || main == Greek) && onlyLookalikes && tld != main) return false;
     return true;
+}
+
+// The script of a label as the address bar would show it (Common: ASCII or undecodable)
+Script labelScript(const std::string& label) {
+    std::vector<uint32_t> cps;
+    if (label.size() > 4 && lowerAscii(label[0]) == 'x' && lowerAscii(label[1]) == 'n' && label[2] == '-' &&
+        label[3] == '-') {
+        if (!punycodeDecode(label.substr(4), cps)) return Common;
+    }
+    for (uint32_t cp : cps) {
+        Script s = scriptOf(cp);
+        if (s != Common) return s;
+    }
+    return Common;
 }
 
 } // namespace
@@ -295,13 +331,15 @@ std::string toUnicode(const std::string& host) {
 std::string displayHost(const std::string& asciiHost) {
     std::string out;
     bool first = true;
-    for (const std::string& label : splitLabels(asciiHost)) {
+    const std::vector<std::string> labels = splitLabels(asciiHost);
+    const Script tld = labels.empty() ? Common : labelScript(labels.back());
+    for (const std::string& label : labels) {
         if (!first) out += '.';
         first = false;
         if (label.size() > 4 && lowerAscii(label[0]) == 'x' && lowerAscii(label[1]) == 'n' && label[2] == '-' &&
             label[3] == '-') {
             std::vector<uint32_t> cps;
-            if (punycodeDecode(label.substr(4), cps) && labelIsSafeToShow(cps)) {
+            if (punycodeDecode(label.substr(4), cps) && labelIsSafeToShow(cps, tld)) {
                 for (uint32_t cp : cps) appendUtf8(out, cp);
                 continue;
             }

@@ -18,6 +18,19 @@
 namespace Zepra::Networking {
 
 /**
+ * @brief One redirect about to be followed (HttpClientConfig::onRedirect)
+ */
+struct RedirectHop {
+    std::string fromUrl;          ///< the request that was redirected
+    std::string toUrl;            ///< where it goes next, absolute; the hook may change it (an https upgrade)
+    int status = 0;               ///< 301, 302, 303, 307 or 308
+    HttpMethod method = HttpMethod::GET;   ///< of the next request (307/308 keep it, others become GET)
+    bool keepsHeaders = false;    ///< the next request keeps the headers (307/308 within one origin)
+    bool sendCookies = true;      ///< for this and later hops; the hook may turn them off
+    std::string blockReason;      ///< with a false return: the response's error
+};
+
+/**
  * @brief HTTP Client configuration
  */
 struct HttpClientConfig {
@@ -31,6 +44,9 @@ struct HttpClientConfig {
     bool useHsts = true;             ///< upgrade http to https for HSTS hosts, and learn new ones
     std::string userAgent = "Zepra/1.0";
     std::string proxyUrl;
+    /// Asked before each redirect is followed (none: all are). False stops
+    /// there: the response is an error (RedirectHop::blockReason), no status.
+    std::function<bool(RedirectHop&)> onRedirect;
 };
 
 /**
