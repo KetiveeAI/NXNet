@@ -15,6 +15,7 @@
 #include "cookie_manager.hpp"
 #include "dns_resolver.hpp"
 #include "hsts_store.hpp"
+#include "site.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -198,7 +199,17 @@ static std::string originOf(const std::string& url) {
 }
 
 // Resolves a Location header against the URL that was requested
-static std::string resolveLocation(const HttpRequest& request, const std::string& location) {
+static std::string resolveLocation(const HttpRequest& request, std::string location) {
+    // In an http(s) URL "\\" is a "/" up to the query (URL Standard). Left as it is,
+    // "https://bank.example\\@evil.example/" names one host to the cookie store and
+    // another to the connection, which would hand bank.example's cookies to evil.example
+    const std::string scheme = schemeOfUrl(location);
+    const bool otherScheme = !scheme.empty() && location.compare(scheme.size(), 3, "://") == 0 &&
+                             scheme != "http" && scheme != "https";
+    if (!otherScheme) {
+        const size_t pathEnd = std::min(location.find_first_of("?#"), location.size());
+        std::replace(location.begin(), location.begin() + static_cast<std::ptrdiff_t>(pathEnd), '\\', '/');
+    }
     size_t colon = location.find("://");
     if (colon != std::string::npos && location.find_first_of("/?#") > colon) {
         return location;  // absolute
@@ -207,6 +218,7 @@ static std::string resolveLocation(const HttpRequest& request, const std::string
     std::string origin = originOf(request.url());
     if (!location.empty() && location[0] == '/') return origin + location;
     std::string path = request.path();
+    if (!location.empty() && location[0] == '?') return origin + path + location;   // the same page, another query
     return origin + path.substr(0, path.rfind('/') + 1) + location;
 }
 
