@@ -7,6 +7,7 @@
 
 #include "http_request.hpp"
 #include "idn.hpp"
+#include "site.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -227,6 +228,22 @@ bool HttpRequest::validate(std::string& error) const {
     if (parts.host.empty() || hasControlOrSpace(parts.host) ||
         parts.host.find_first_of("[]/?#@") != std::string::npos) {
         error = "Invalid host in URL";
+        return false;
+    }
+    // Cookies, HSTS and same-site rules go by hostOfUrl(), the connection by parts.host.
+    // A URL the two read differently is never sent: one site would get another's cookies
+    std::string connectHost = hostHeader();
+    std::transform(connectHost.begin(), connectHost.end(), connectHost.begin(), ::tolower);
+    if (!connectHost.empty() && connectHost.back() == '.') connectHost.pop_back();
+    if (connectHost != hostOfUrl(url_) || (!parts.hostBracketed && parts.host.find(':') != std::string::npos)) {
+        error = "Ambiguous host in URL";
+        return false;
+    }
+    // Brackets hold an IPv6 address, never a name: "[bank.example]" would connect to the
+    // name while HSTS takes it for an address and lets the request go in plain text
+    if (parts.hostBracketed && (parts.host.find(':') == std::string::npos ||
+                                parts.host.find_first_not_of("0123456789abcdefABCDEF:.") != std::string::npos)) {
+        error = "Invalid IPv6 address in URL";
         return false;
     }
     if (!parts.port.empty() && parsePort(parts.port) < 0) {
