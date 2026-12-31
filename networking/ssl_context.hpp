@@ -170,13 +170,22 @@ public:
          * @brief TLS handshake
          * @param sessionKey when set (e.g. "host:port"), a session saved under this key
          *        by an earlier verified connection is resumed, and new sessions are saved
+         * @param wait for a socket that does not block: returns once it can be read
+         *        (or written), or false to give the handshake up
          */
-        bool connect(const std::string& hostname, const std::string& sessionKey = "");
+        bool connect(const std::string& hostname, const std::string& sessionKey = "",
+                     const std::function<bool(bool forWrite)>& wait = {});
         bool accept();
         
         int read(void* buffer, size_t size);
         int write(const void* buffer, size_t size);
         
+        /** @brief What a read() or write() that moved nothing waits for. After a
+         *  read() of 0, Nothing means the end of the stream. A write() has to be
+         *  tried again with the same bytes. */
+        enum class WaitsFor { Nothing, Read, Write };
+        WaitsFor waitsFor() const { return waitsFor_; }
+
         /** @brief Decrypted bytes buffered inside OpenSSL (poll() can't see them) */
         size_t pending() const;
         
@@ -194,6 +203,9 @@ public:
         bool verifyCertificate_ = true;
         std::string sessionKey_;
         CertVerifyResult verifyResult_ = CertVerifyResult::OK;
+        WaitsFor waitsFor_ = WaitsFor::Nothing;
+
+        void noteWait(int result);
     };
     
     std::unique_ptr<SSLSocket> createSocket(int fd);
