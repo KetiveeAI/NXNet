@@ -27,6 +27,9 @@ namespace Zepra::Networking {
  */
 using HttpReadFn = std::function<long(char* buf, size_t len)>;
 
+/** @brief Takes a piece of a body; false: no more */
+using HttpBodyFn = std::function<bool(const uint8_t* data, size_t size)>;
+
 struct HttpWireResponse {
     int versionMinor = 1;              // HTTP/1.<minor>
     int statusCode = 0;
@@ -49,9 +52,13 @@ struct HttpWireResponse {
  * @param headRequest the request was HEAD, so the response has no body
  * @param progress asked with the size of the body so far: once the head is in
  *        `out`, before each read after that, and at the end. False: stop reading.
+ * @param sink asked once, when the head of a response with a body is in `out`:
+ *        the function that gets the body in place of out.body (false from it:
+ *        stop reading), or an empty one
  * @return false when no valid status line and headers arrived (see out.error)
  */
 bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse& out,
-                      const std::function<bool(size_t held)>& progress = {});
+                      const std::function<bool(size_t held)>& progress = {},
+                      const std::function<HttpBodyFn()>& sink = {});
 
 } // namespace Zepra::Networking
