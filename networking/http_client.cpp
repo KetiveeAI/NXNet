@@ -369,6 +369,7 @@ private:
                 HttpRequest next(keepMethod ? request.method() : HttpMethod::GET, target);
                 if (keepMethod) next.setBody(request.body());
                 next.setBodyProgress(request.bodyProgress());
+                next.setBodySink(request.bodySink());
                 final = sendFollowingRedirects(next, redirectsLeft - 1, nextCookies);
             }
             // The timings describe the final hop; this hop counts as redirect time
@@ -430,6 +431,13 @@ private:
                 return ask(held);
             };
         }
+        std::function<BodyReceiver()> bodySink;
+        if (request.bodySink()) {
+            bodySink = [&] {
+                headCame = true;
+                return request.bodySink()(BodyHead{wire.statusCode, wire.headers, request.url(), wire.contentLength});
+            };
+        }
         const auto stop = [&] {
             if (headCame) fillResponse(wire, response);
             response.setBody(std::vector<uint8_t>());
@@ -483,12 +491,12 @@ private:
                     if (n > 0 && !gotByte) { gotByte = true; firstByte = Clock::now(); }
                     return n;
                 },
-                headRequest, wire, bodyGrew);
+                headRequest, wire, bodyGrew, bodySink);
             auto readEnd = Clock::now();
             timings.waitMs = msBetween(sendEnd, gotByte ? firstByte : readEnd);
             timings.receiveMs = gotByte ? msBetween(firstByte, readEnd) : 0;
             response.setTimings(timings);
-            if (stopped) return stop();
+            if (stopped || wire.stopped) return stop();
             if (!ok) {
                 if (reused && wire.bytesReceived == 0) continue;
                 if (wire.bytesReceived == 0) {
@@ -499,13 +507,14 @@ private:
                 return;
             }
             if (!wire.complete) {
-                std::cerr << "[HTTPClient] Response body ended early (" << wire.body.size()
-                          << " bytes): " << request.url() << std::endl;
+                std::cerr << "[HTTPClient] Response body ended early (" << wire.bytesReceived
+                          << " bytes received): " << request.url() << std::endl;
             }
 
             fillResponse(wire, response);
             response.setBytesReceived(wire.bytesReceived);
             response.setConnectionReused(reused);
+            response.setBodyComplete(wire.complete);
             if (wire.keepAlive) getConnectionPool().put(std::move(conn));
             return;
         }

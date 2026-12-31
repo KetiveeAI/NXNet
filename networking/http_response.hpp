@@ -42,7 +42,7 @@ enum class NetErrorKind {
     Certificate,   ///< the server's certificate was not accepted (see certError())
     Protocol,      ///< the answer was not valid HTTP
     Other,
-    Stopped        ///< HttpRequest::bodyProgress() said so; status and headers are there if they came
+    Stopped        ///< HttpRequest::bodyProgress() or a body's receiver said so; status and headers are there if they came
 };
 
 /**
@@ -84,6 +84,9 @@ public:
     void appendBody(const uint8_t* data, size_t size);
     const std::vector<uint8_t>& body() const { return body_; }
     std::vector<uint8_t> takeBody() { return std::move(body_); }
+    /// False when the connection ended before the body did
+    void setBodyComplete(bool complete) { bodyComplete_ = complete; }
+    bool bodyComplete() const { return bodyComplete_; }
     std::string bodyString() const;
     size_t contentLength() const;
     
@@ -133,6 +136,7 @@ private:
     std::string statusMessage_;
     std::unordered_map<std::string, std::string> headers_;
     std::vector<uint8_t> body_;
+    bool bodyComplete_ = true;
     double timingMs_ = 0;
     HttpTimings timings_;
     HttpHeaderList headerList_;

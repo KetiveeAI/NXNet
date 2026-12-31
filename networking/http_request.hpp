@@ -47,6 +47,23 @@ struct BodyProgress {
 using BodyProgressCallback = std::function<bool(const BodyProgress&)>;
 
 /**
+ * @brief The head of an answer whose body is about to be read (HttpRequest::setBodySink)
+ */
+struct BodyHead {
+    int status;
+    const std::vector<std::pair<std::string, std::string>>& headers;   ///< in arrival order
+    const std::string& url;   ///< of this hop
+    int64_t length;           ///< the Content-Length of the body, -1 when there is none
+};
+
+/// Gets a body piece by piece, transfer framing removed, content codings not.
+/// False stops the transfer, as BodyProgressCallback does.
+using BodyReceiver = std::function<bool(const uint8_t* data, size_t size)>;
+
+/// Who gets the body of this answer; an empty function: the response holds it, as usual
+using BodySink = std::function<BodyReceiver(const BodyHead&)>;
+
+/**
  * @brief HTTP Request
  */
 class HttpRequest {
@@ -91,6 +108,12 @@ public:
     /// sends. Looking up the name and connecting are not interrupted.
     void setBodyProgress(BodyProgressCallback callback) { bodyProgress_ = std::move(callback); }
     const BodyProgressCallback& bodyProgress() const { return bodyProgress_; }
+
+    /// For bodies too large to hold. Asked on the thread of the request, for each
+    /// hop of a redirect that has a body. What a receiver takes is not in the
+    /// response, nor in BodyProgress::held; see HttpResponse::bodyComplete().
+    void setBodySink(BodySink sink) { bodySink_ = std::move(sink); }
+    const BodySink& bodySink() const { return bodySink_; }
     
     // URL components
     std::string scheme() const;
@@ -116,6 +139,7 @@ private:
     std::vector<uint8_t> body_;
     int timeoutMs_ = 30000;
     BodyProgressCallback bodyProgress_;
+    BodySink bodySink_;
 };
 
 } // namespace Zepra::Networking

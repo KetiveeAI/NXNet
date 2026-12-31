@@ -71,6 +71,8 @@ public:
         return !stopped_;
     }
     bool stopped() const { return stopped_; }
+    // Body bytes go to `receiver`, no longer to the vectors of the calls below
+    void sendTo(HttpBodyFn receiver) { receiver_ = std::move(receiver); }
 
     size_t bytesReceived() const { return received_; }
     size_t buffered() const { return buf_.size() - pos_; }
@@ -100,8 +102,7 @@ public:
         while (n > 0) {
             if (buffered() == 0 && !fill()) return false;
             size_t take = std::min(n, buffered());
-            out.insert(out.end(), buf_.begin() + pos_, buf_.begin() + pos_ + take);
-            pos_ += take;
+            if (!deliver(take, out)) return false;
             n -= take;
         }
         return true;
@@ -110,13 +111,23 @@ public:
     // Appends everything until the peer closes; false if it ended in an error
     bool readToEnd(std::vector<uint8_t>& out) {
         for (;;) {
-            out.insert(out.end(), buf_.begin() + pos_, buf_.end());
-            pos_ = buf_.size();
+            if (!deliver(buffered(), out)) return false;
             if (!fill()) return !failed_;
         }
     }
 
 private:
+    // The next n buffered bytes are body
+    bool deliver(size_t n, std::vector<uint8_t>& out) {
+        if (!receiver_) {
+            out.insert(out.end(), buf_.begin() + pos_, buf_.begin() + pos_ + n);
+        } else if (n > 0 && !receiver_(reinterpret_cast<const uint8_t*>(buf_.data()) + pos_, n)) {
+            stopped_ = true;
+        }
+        pos_ += n;
+        return !stopped_;
+    }
+
     bool fill() {
         if (pos_ == buf_.size()) {
             buf_.clear();
@@ -144,6 +155,7 @@ private:
     bool failed_ = false;
     const std::vector<uint8_t>* body_ = nullptr;
     const std::function<bool(size_t)>* progress_ = nullptr;
+    HttpBodyFn receiver_;
     bool stopped_ = false;
 };
 
@@ -278,7 +290,8 @@ const std::string* HttpWireResponse::header(const std::string& name) const {
 }
 
 bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse& out,
-                      const std::function<bool(size_t held)>& progress) {
+                      const std::function<bool(size_t held)>& progress,
+                      const std::function<HttpBodyFn()>& sink) {
     WireReader reader(read);
     out = HttpWireResponse{};
 
@@ -315,7 +328,14 @@ bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse
         reader.watch(out.body, progress);
     }
 
-    if (!reader.mayGoOn()) {
+    bool held = true;
+    if (reader.mayGoOn() && !noBody && sink) {
+        HttpBodyFn receiver = sink();
+        held = !receiver;
+        reader.sendTo(std::move(receiver));
+    }
+
+    if (reader.stopped()) {
         // (not even the first byte of the body is wanted)
     } else if (out.statusCode == 101) {
         persistent = false;  // the connection now speaks another protocol
@@ -342,7 +362,7 @@ bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse
             return false;
         }
         size_t len = static_cast<size_t>(contentLength);
-        out.body.reserve(std::min(len, MAX_RESERVE));
+        if (held) out.body.reserve(std::min(len, MAX_RESERVE));
         out.complete = reader.readExact(len, out.body);
     } else {
         // No framing: the body ends when the server closes the connection
