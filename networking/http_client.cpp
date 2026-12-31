@@ -17,11 +17,19 @@
 #include "hsts_store.hpp"
 #include "site.hpp"
 
+#include <cerrno>
+
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 static inline int closeSocket(int s) { return ::closesocket(static_cast<SOCKET>(s)); }
 static inline int pollSockets(WSAPOLLFD* fds, ULONG n, int timeoutMs) { return ::WSAPoll(fds, n, timeoutMs); }
+static inline bool dontBlock(int s) {
+    u_long on = 1;
+    return ::ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &on) == 0;
+}
+static inline bool wouldBlock() { return ::WSAGetLastError() == WSAEWOULDBLOCK; }
+static inline bool interrupted() { return ::WSAGetLastError() == WSAEINTR; }
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -34,10 +42,17 @@ static inline int pollSockets(WSAPOLLFD* fds, ULONG n, int timeoutMs) { return :
 #include <signal.h>
 static inline int closeSocket(int s) { return ::close(s); }
 static inline int pollSockets(struct pollfd* fds, nfds_t n, int timeoutMs) { return ::poll(fds, n, timeoutMs); }
+static inline bool dontBlock(int s) {
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    return flags >= 0 && ::fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+static inline bool wouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+static inline bool interrupted() { return errno == EINTR; }
 #endif
 
 #include <sstream>
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include <atomic>
 #include <fstream>
@@ -64,6 +79,29 @@ static constexpr int SEND_FLAGS = 0;
 // Connection
 // =============================================================================
 
+/// Whether a request is still wanted; asked now and then while it waits
+using StillWanted = std::function<bool()>;
+static constexpr int ASK_EVERY_MS = 250;
+
+/// Waits until the socket can be read (or written); false on a timeout or an
+/// error, or when the request is not wanted any more
+static bool waitForSocket(int socket, bool forWrite, int timeoutMs, const StillWanted& stillWanted) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        const int left = static_cast<int>(std::max(0.0, std::ceil(msBetween(Clock::now(), deadline))));
+        struct pollfd pfd = {};
+        pfd.fd = socket;
+        pfd.events = forWrite ? POLLOUT : POLLIN;
+        const int ready = pollSockets(&pfd, 1, stillWanted ? std::min(left, ASK_EVERY_MS) : left);
+        if (ready > 0) return true;
+        if (ready < 0 && !interrupted()) return false;
+        if (stillWanted && !stillWanted()) return false;
+        if (Clock::now() >= deadline) return false;
+    }
+}
+
+/// Its socket does not block: each call waits for itself, so that a peer that
+/// sends half a TLS record, or takes nothing, cannot hold the thread
 struct Connection {
     int socket = -1;
     std::unique_ptr<SSLContext::SSLSocket> sslSocket;
@@ -73,27 +111,45 @@ struct Connection {
 
     ~Connection() { close(); }
 
-    // Waits up to timeoutMs for data; >0 bytes, 0 when the peer closed, -1 on error/timeout
-    long read(char* buffer, size_t size, int timeoutMs) {
-        // Bytes OpenSSL already decrypted are invisible to poll()
-        if (!(sslSocket && sslSocket->pending() > 0)) {
-            struct pollfd pfd = {};
-            pfd.fd = socket;
-            pfd.events = POLLIN;
-            if (pollSockets(&pfd, 1, timeoutMs) <= 0) return -1;
+    // Waits up to timeoutMs for the peer to send something; >0 bytes, 0 when the
+    // peer closed, -1 on error/timeout or when not wanted any more
+    long read(char* buffer, size_t size, int timeoutMs, const StillWanted& stillWanted) {
+        using WaitsFor = SSLContext::SSLSocket::WaitsFor;
+        for (;;) {
+            bool forWrite = false;
+            if (sslSocket) {
+                const int n = sslSocket->read(buffer, size);
+                if (n != 0 || sslSocket->waitsFor() == WaitsFor::Nothing) return n;
+                forWrite = sslSocket->waitsFor() == WaitsFor::Write;
+            } else {
+                const long n = ::recv(socket, buffer, static_cast<int>(size), 0);
+                if (n >= 0) return n;
+                if (interrupted()) continue;
+                if (!wouldBlock()) return -1;
+            }
+            if (!waitForSocket(socket, forWrite, timeoutMs, stillWanted)) return -1;
         }
-        if (sslSocket) return sslSocket->read(buffer, size);
-        long n = ::recv(socket, buffer, static_cast<int>(size), 0);
-        return n < 0 ? -1 : n;
     }
 
-    bool writeAll(const char* data, size_t len) {
+    bool writeAll(const char* data, size_t len, int timeoutMs, const StillWanted& stillWanted) {
+        using WaitsFor = SSLContext::SSLSocket::WaitsFor;
         while (len > 0) {
-            long n = sslSocket ? sslSocket->write(data, len)
-                               : ::send(socket, data, static_cast<int>(len), SEND_FLAGS);
-            if (n <= 0) return false;
-            data += n;
-            len -= static_cast<size_t>(n);
+            const long n = sslSocket ? sslSocket->write(data, len)
+                                     : ::send(socket, data, static_cast<int>(len), SEND_FLAGS);
+            if (n > 0) {
+                data += n;
+                len -= static_cast<size_t>(n);
+                continue;
+            }
+            bool forWrite = true;
+            if (sslSocket) {
+                if (sslSocket->waitsFor() == WaitsFor::Nothing) return false;
+                forWrite = sslSocket->waitsFor() == WaitsFor::Write;
+            } else {
+                if (interrupted()) continue;
+                if (!wouldBlock()) return false;
+            }
+            if (!waitForSocket(socket, forWrite, timeoutMs, stillWanted)) return false;
         }
         return true;
     }
@@ -312,6 +368,7 @@ private:
             } else {
                 HttpRequest next(keepMethod ? request.method() : HttpMethod::GET, target);
                 if (keepMethod) next.setBody(request.body());
+                next.setBodyProgress(request.bodyProgress());
                 final = sendFollowingRedirects(next, redirectsLeft - 1, nextCookies);
             }
             // The timings describe the final hop; this hop counts as redirect time
@@ -348,6 +405,38 @@ private:
         bool headRequest = request.method() == HttpMethod::HEAD;
         int readTimeoutMs = config_.readTimeoutMs > 0 ? config_.readTimeoutMs : 30000;
 
+        // The caller's say over the transfer; once it said no it is not asked again
+        HttpWireResponse wire;
+        BodyProgress progress;
+        bool stopped = false;
+        bool headCame = false;
+        auto lastAsked = Clock::now();
+        const auto ask = [&](size_t held) {
+            if (stopped) return false;
+            progress.held = held;
+            progress.announced = wire.contentLength;
+            progress.status = headCame ? wire.statusCode : 0;
+            progress.headers = headCame ? &wire.headers : nullptr;
+            lastAsked = Clock::now();
+            stopped = !request.bodyProgress()(progress);
+            return !stopped;
+        };
+        StillWanted stillWanted;
+        std::function<bool(size_t)> bodyGrew;
+        if (request.bodyProgress()) {
+            stillWanted = [&] { return ask(static_cast<size_t>(progress.held)); };
+            bodyGrew = [&](size_t held) {
+                headCame = true;
+                return ask(held);
+            };
+        }
+        const auto stop = [&] {
+            if (headCame) fillResponse(wire, response);
+            response.setBody(std::vector<uint8_t>());
+            response.setBytesReceived(wire.bytesReceived);
+            response.setError("The transfer was stopped", NetErrorKind::Stopped);
+        };
+
         // A reused connection may have been closed by the server just as we sent;
         // if nothing came back, the request is retried once on a new connection
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -358,7 +447,8 @@ private:
                 std::string error;
                 NetErrorKind kind = NetErrorKind::Other;
                 int certError = 0;
-                conn = openConnection(host, port, secure, error, timings, kind, certError);
+                conn = openConnection(host, port, secure, error, timings, kind, certError, stillWanted);
+                if (stopped) return stop();
                 if (!conn) {
                     response.setTimings(timings);
                     response.setError(error, kind);
@@ -370,31 +460,35 @@ private:
             bool reused = conn->reused;
 
             auto sendStart = Clock::now();
-            bool sent = conn->writeAll(requestBytes.data(), requestBytes.size());
+            bool sent = conn->writeAll(requestBytes.data(), requestBytes.size(), config_.connectTimeoutMs, stillWanted);
             auto sendEnd = Clock::now();
             timings.sendMs = msBetween(sendStart, sendEnd);
             if (!sent) {
+                if (stopped) return stop();
                 if (reused) continue;
                 std::cerr << "[HTTPClient] Send failed!" << std::endl;
                 response.setError("Failed to send request");
                 return;
             }
 
-            HttpWireResponse wire;
+            wire = HttpWireResponse{};
             Connection* c = conn.get();
             Clock::time_point firstByte;
             bool gotByte = false;
             bool ok = readHttpResponse(
-                [c, readTimeoutMs, &firstByte, &gotByte](char* buf, size_t len) {
-                    long n = c->read(buf, len, readTimeoutMs);
+                [&, c](char* buf, size_t len) -> long {
+                    // (a server that never pauses is not waited for)
+                    if (stillWanted && msBetween(lastAsked, Clock::now()) >= ASK_EVERY_MS && !stillWanted()) return -1;
+                    long n = c->read(buf, len, readTimeoutMs, stillWanted);
                     if (n > 0 && !gotByte) { gotByte = true; firstByte = Clock::now(); }
                     return n;
                 },
-                headRequest, wire);
+                headRequest, wire, bodyGrew);
             auto readEnd = Clock::now();
             timings.waitMs = msBetween(sendEnd, gotByte ? firstByte : readEnd);
             timings.receiveMs = gotByte ? msBetween(firstByte, readEnd) : 0;
             response.setTimings(timings);
+            if (stopped) return stop();
             if (!ok) {
                 if (reused && wire.bytesReceived == 0) continue;
                 if (wire.bytesReceived == 0) {
@@ -490,7 +584,8 @@ private:
     // A new connection; fills the DNS, connect and TLS phases of `timings`
     std::unique_ptr<Connection> openConnection(const std::string& host, int port, bool secure,
                                                std::string& error, HttpTimings& timings,
-                                               NetErrorKind& kind, int& certError) {
+                                               NetErrorKind& kind, int& certError,
+                                               const StillWanted& stillWanted) {
 #if !defined(_WIN32) && !defined(SO_NOSIGPIPE)
         // TLS writes go through OpenSSL's write(), which MSG_NOSIGNAL can't reach:
         // a server closing a kept-alive connection must not kill the process
@@ -577,6 +672,11 @@ private:
 
         auto conn = std::make_unique<Connection>();
         conn->socket = sock;
+        if (!dontBlock(sock)) {
+            error = "Failed to set up the connection";
+            kind = NetErrorKind::Connect;
+            return nullptr;
+        }
 
         // SSL handshake if HTTPS
         if (secure) {
@@ -588,7 +688,9 @@ private:
             }
 
             auto tlsStart = Clock::now();
-            bool handshake = conn->sslSocket->connect(host, host + ":" + std::to_string(port));
+            bool handshake = conn->sslSocket->connect(
+                host, host + ":" + std::to_string(port),
+                [&](bool forWrite) { return waitForSocket(sock, forWrite, config_.connectTimeoutMs, stillWanted); });
             timings.tlsMs = msBetween(tlsStart, Clock::now());
             if (!handshake) {
                 CertVerifyResult cert = conn->sslSocket->getVerifyResult();
