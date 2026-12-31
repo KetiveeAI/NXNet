@@ -514,7 +514,14 @@ const char* certVerifyResultText(CertVerifyResult result) {
     }
 }
 
-bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::string& sessionKey) {
+void SSLContext::SSLSocket::noteWait(int result) {
+    const int err = result > 0 ? SSL_ERROR_NONE : SSL_get_error(static_cast<SSL*>(ssl_), result);
+    waitsFor_ = err == SSL_ERROR_WANT_READ ? WaitsFor::Read
+              : err == SSL_ERROR_WANT_WRITE ? WaitsFor::Write : WaitsFor::Nothing;
+}
+
+bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::string& sessionKey,
+                                    const std::function<bool(bool forWrite)>& wait) {
     if (!ssl_) return false;
 
     SSL* ssl = static_cast<SSL*>(ssl_);
@@ -536,8 +543,17 @@ bool SSLContext::SSLSocket::connect(const std::string& hostname, const std::stri
         }
     }
 
+    // The caller waits for itself, so no call may go on by itself either: else
+    // one SSL_read() lasts for as long as the peer sends records without data
+    if (wait) SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
+
     // Perform TLS handshake
-    int result = SSL_connect(ssl);
+    int result = 0;
+    do {
+        ERR_clear_error();   // (what an earlier call left would count as this one's)
+        result = SSL_connect(ssl);
+        noteWait(result);
+    } while (waitsFor_ != WaitsFor::Nothing && wait && wait(waitsFor_ == WaitsFor::Write));
     // The verification result explains a refused certificate (expired, wrong
     // host, unknown issuer), whether or not the handshake went through
     verifyResult_ = mapVerifyResult(SSL_get_verify_result(ssl));
@@ -577,15 +593,16 @@ int SSLContext::SSLSocket::read(void* buffer, size_t size) {
     if (!ssl_) return -1;
     
     SSL* ssl = static_cast<SSL*>(ssl_);
+    ERR_clear_error();
     int result = SSL_read(ssl, buffer, static_cast<int>(size));
+    noteWait(result);
     
     if (result <= 0) {
         int err = SSL_get_error(ssl, result);
         switch (err) {
             case SSL_ERROR_WANT_READ:
             case SSL_ERROR_WANT_WRITE:
-                // Non-blocking would need retry, but we're blocking
-                // Return 0 to indicate no data available yet
+                // No data yet: waitsFor() tells it from the end of the stream
                 return 0;
             case SSL_ERROR_ZERO_RETURN:
                 // Clean TLS shutdown - connection closed
@@ -623,7 +640,10 @@ int SSLContext::SSLSocket::read(void* buffer, size_t size) {
 
 int SSLContext::SSLSocket::write(const void* buffer, size_t size) {
     if (!ssl_) return -1;
-    return SSL_write(static_cast<SSL*>(ssl_), buffer, static_cast<int>(size));
+    ERR_clear_error();
+    const int result = SSL_write(static_cast<SSL*>(ssl_), buffer, static_cast<int>(size));
+    noteWait(result);
+    return result;
 }
 
 size_t SSLContext::SSLSocket::pending() const {

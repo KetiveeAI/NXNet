@@ -279,7 +279,8 @@ DnsResult DnsResolver::getCached(const std::string& hostname) {
 // =============================================================================
 
 DnsResolver& getDnsResolver() {
-    static DnsResolver instance;
+    // Never destroyed: threads may still wait for an answer while the program exits
+    static DnsResolver& instance = *new DnsResolver();
     return instance;
 }
 
