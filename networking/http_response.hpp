@@ -41,7 +41,8 @@ enum class NetErrorKind {
     Tls,           ///< the TLS handshake failed for another reason than the certificate
     Certificate,   ///< the server's certificate was not accepted (see certError())
     Protocol,      ///< the answer was not valid HTTP
-    Other
+    Other,
+    Stopped        ///< HttpRequest::bodyProgress() said so; status and headers are there if they came
 };
 
 /**
@@ -82,6 +83,7 @@ public:
     void setBody(std::vector<uint8_t>&& body) { body_ = std::move(body); }
     void appendBody(const uint8_t* data, size_t size);
     const std::vector<uint8_t>& body() const { return body_; }
+    std::vector<uint8_t> takeBody() { return std::move(body_); }
     std::string bodyString() const;
     size_t contentLength() const;
     

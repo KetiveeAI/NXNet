@@ -61,6 +61,17 @@ class WireReader {
 public:
     explicit WireReader(const HttpReadFn& read) : read_(read) {}
 
+    // From here on `progress` is asked before each read; false ends the stream
+    void watch(const std::vector<uint8_t>& body, const std::function<bool(size_t)>& progress) {
+        body_ = &body;
+        progress_ = &progress;
+    }
+    bool mayGoOn() {
+        if (progress_ && *progress_ && !stopped_) stopped_ = !(*progress_)(body_->size());
+        return !stopped_;
+    }
+    bool stopped() const { return stopped_; }
+
     size_t bytesReceived() const { return received_; }
     size_t buffered() const { return buf_.size() - pos_; }
 
@@ -114,6 +125,7 @@ private:
             buf_.erase(0, pos_);
             pos_ = 0;
         }
+        if (!mayGoOn()) return false;
         char tmp[16 * 1024];
         long n = read_(tmp, sizeof(tmp));
         if (n > 0) {
@@ -130,6 +142,9 @@ private:
     size_t pos_ = 0;
     size_t received_ = 0;
     bool failed_ = false;
+    const std::vector<uint8_t>* body_ = nullptr;
+    const std::function<bool(size_t)>* progress_ = nullptr;
+    bool stopped_ = false;
 };
 
 // "HTTP/1.1 200 OK"
@@ -262,7 +277,8 @@ const std::string* HttpWireResponse::header(const std::string& name) const {
     return nullptr;
 }
 
-bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse& out) {
+bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse& out,
+                      const std::function<bool(size_t held)>& progress) {
     WireReader reader(read);
     out = HttpWireResponse{};
 
@@ -294,7 +310,14 @@ bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse
     bool noBody = headRequest || out.statusCode == 101 || out.statusCode == 204 ||
                   out.statusCode == 304 || out.statusCode < 200;
 
-    if (out.statusCode == 101) {
+    if (!noBody) {
+        if (!te && clPresent) out.contentLength = contentLength;
+        reader.watch(out.body, progress);
+    }
+
+    if (!reader.mayGoOn()) {
+        // (not even the first byte of the body is wanted)
+    } else if (out.statusCode == 101) {
         persistent = false;  // the connection now speaks another protocol
         out.complete = true;
     } else if (noBody) {
@@ -325,6 +348,12 @@ bool readHttpResponse(const HttpReadFn& read, bool headRequest, HttpWireResponse
         // No framing: the body ends when the server closes the connection
         out.complete = reader.readToEnd(out.body);
         persistent = false;
+    }
+
+    if (!reader.mayGoOn()) {
+        out.stopped = true;
+        out.complete = false;
+        std::vector<uint8_t>().swap(out.body);
     }
 
     // Bytes past the end of the response mean we lost track of the framing
